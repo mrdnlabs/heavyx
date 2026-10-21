@@ -17,6 +17,7 @@
 #include "labelparse.h"
 #include "preprocess.h"
 #include "model_params.h"  // Generated at build time by extract_model_params.py
+#include "MAP.h"
 
 #define LOG(fmt, args...)    { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args);}
 #define LOG_WARN(fmt, args...)    { syslog(LOG_WARNING, fmt, ## args); printf(fmt, ## args);}
@@ -107,6 +108,18 @@ static char OBJECT_DETECTOR_INPUT_FILE_PATTERN[] = "/tmp/larod.in.test-XXXXXX";
 static char OBJECT_DETECTOR_OUT1_FILE_PATTERN[]  = "/tmp/larod.out1.test-XXXXXX";
 char PP_HD_INPUT_FILE_PATTERN[]  = "/tmp/larod.pp.hd.test-XXXXXX";
 char PP_HD_OUTPUT_FILE_PATTERN[] = "/tmp/larod.pp.hd.out.test-XXXXXX";
+static char PP_LB_OUTPUT_FILE_PATTERN[] = "/tmp/larod.pp.lb.test-XXXXXX";
+
+/* Real letterbox (1.5.0). The model was trained on letterboxed images --
+ * YOLOv5 pads to square rather than distorting -- but larod's preprocessor
+ * can only resize, so it used to squash the 16:9 frame into 640x640, 1.78x
+ * narrower than anything the model saw in training. Now it resizes into a
+ * separate 640x360 buffer at the right aspect, and each frame is copied
+ * between the padding bands of the model input, which are filled once. */
+#define LETTERBOX_PAD_VALUE 114   /* YOLOv5's letterbox grey */
+static int   lbContentH = 0, lbPadY = 0;
+static void* ppLbAddr = MAP_FAILED;
+static int   ppLbFd = -1;
 
 int inferenceErrors = 5;
 static int currentRefId = 1;
@@ -209,6 +222,11 @@ Model_Inference(VdoBuffer* image) {
         return 0;
     }
     
+    if (lbContentH) {
+        /* picture between the padding bands; ~0.7 MB, negligible next to inference */
+        memcpy((unsigned char*)larodInputAddr + (size_t)lbPadY * modelWidth * channels,
+               ppLbAddr, (size_t)modelWidth * lbContentH * channels);
+    }
     if (lseek(larodOutput1Fd, 0, SEEK_SET) == -1) {
         LOG_WARN("%s: Unable to rewind output file position: %s\n", __func__, strerror(errno));
         inferenceErrors--;
@@ -364,12 +382,14 @@ Model_GetImageData(const cJSON* detection, unsigned* jpeg_size, int* out_x, int*
     }
 
 	// Coordinates are in pixels relative to model input, scale to video frame pixels
-	double scale_x = (double)videoWidth / (double)modelWidth;
-	double scale_y = (double)videoHeight / (double)modelHeight;
-	int det_pixel_x = (int)round(xObj->valuedouble * scale_x);
-	int det_pixel_y = (int)round(yObj->valuedouble * scale_y);
-	int det_pixel_w = (int)round(wObj->valuedouble * scale_x);
-	int det_pixel_h = (int)round(hObj->valuedouble * scale_y);
+	/* Through MAP, not a per-axis scale: with real letterboxing the model's
+	 * y includes the top padding, which a plain scale would not remove. */
+	MAP_Transform cmap = MAP_Make(modelWidth, modelHeight, videoWidth, videoHeight,
+	                              preprocess_mode_to_string(scaleMode));
+	int det_pixel_x = (int)round(MAP_X(&cmap, xObj->valuedouble));
+	int det_pixel_y = (int)round(MAP_Y(&cmap, yObj->valuedouble));
+	int det_pixel_w = (int)round(MAP_W(&cmap, wObj->valuedouble));
+	int det_pixel_h = (int)round(MAP_H(&cmap, hObj->valuedouble));
 
     int crop_x = det_pixel_x - leftborder_px;
     int crop_y = det_pixel_y - topborder_px;
@@ -686,6 +706,10 @@ Model_Cleanup() {
     if (larodModelFd >= 0) close(larodModelFd);
     if (larodInputAddr != MAP_FAILED) munmap(larodInputAddr, modelWidth * modelHeight * channels);
     if (larodInputFd >= 0) close(larodInputFd);
+    if (ppLbAddr != MAP_FAILED) munmap(ppLbAddr, (size_t)modelWidth * lbContentH * channels);
+    if (ppLbFd >= 0) close(ppLbFd);
+    ppLbAddr = MAP_FAILED;
+    ppLbFd = -1;
     if (ppInputAddr != MAP_FAILED) munmap(ppInputAddr, modelWidth * modelHeight * channels);
     if (ppInputFd >= 0) close(ppInputFd);
     if (larodOutput1Addr != MAP_FAILED) munmap(larodOutput1Addr, outputBufferSize);
@@ -909,6 +933,15 @@ cJSON* Model_Setup(void) {
         }
         LOG("Video: %ux%u (16:9 letterbox mode)\n", videoWidth, videoHeight);
     }
+    if (scaleMode == SCALE_MODE_LETTERBOX) {
+        lbContentH = MAP_LetterboxContentH(modelWidth, videoWidth, videoHeight);
+        lbPadY = (modelHeight - lbContentH) / 2;
+        LOG("Letterbox: %ux%u frame -> %ux%d picture, %d px padding top and bottom\n",
+            videoWidth, videoHeight, modelWidth, lbContentH, lbPadY);
+    } else {
+        lbContentH = 0;
+        lbPadY = 0;
+    }
 
     // Step 6: Load labels
     if (!labels_parse_file(activeLabelsPath, &modelLabels, &labelBuffer, &numLabels)) {
@@ -935,6 +968,8 @@ cJSON* Model_Setup(void) {
     cJSON_AddStringToObject(modelConfig, "videoAspect", videoAspect);
     cJSON_AddNumberToObject(modelConfig, "scaleMode", (int)scaleMode);
     cJSON_AddStringToObject(modelConfig, "scaleModeName", preprocess_mode_to_string(scaleMode));
+    cJSON_AddNumberToObject(modelConfig, "letterboxPadY", lbPadY);
+    cJSON_AddNumberToObject(modelConfig, "letterboxContentHeight", lbContentH);
 
     cJSON_AddNumberToObject(modelConfig, "boxes", boxes);
     cJSON_AddNumberToObject(modelConfig, "classes", classes);
@@ -987,7 +1022,8 @@ cJSON* Model_Setup(void) {
         Model_Cleanup();
         return 0;
     }
-    if (!larodMapSetIntArr2(ppMap, "image.output.size", modelWidth, modelHeight, &error)) {
+    if (!larodMapSetIntArr2(ppMap, "image.output.size", modelWidth,
+                            lbContentH ? (unsigned)lbContentH : modelHeight, &error)) {
         LOG_WARN("%s: Failed setting preprocessing parameters: %s\n", __func__, error->msg);
         Model_Cleanup();
         return 0;
@@ -1112,7 +1148,7 @@ cJSON* Model_Setup(void) {
     }
 
     size_t rgbBufferSize = ppOutputPitches->pitches[0];
-    size_t expectedSize = modelWidth * modelHeight * channels;
+    size_t expectedSize = modelWidth * (lbContentH ? (unsigned)lbContentH : modelHeight) * channels;
     if (expectedSize != rgbBufferSize) {
         LOG_WARN("%s: Expected video output size %zu, actual %zu\n", __func__, expectedSize, rgbBufferSize);
         Model_Cleanup();
@@ -1141,6 +1177,17 @@ cJSON* Model_Setup(void) {
         LOG_WARN("%s: Could not allocate input tensor\n", __func__);
         Model_Cleanup();
         return 0;
+    }
+    if (lbContentH) {
+        if (!createAndMapTmpFile(PP_LB_OUTPUT_FILE_PATTERN, modelWidth * lbContentH * channels,
+                                 &ppLbAddr, &ppLbFd)) {
+            LOG_WARN("%s: Could not allocate letterbox preprocessing buffer\n", __func__);
+            Model_Cleanup();
+            return 0;
+        }
+        /* the padding bands never change: fill the whole input once and
+         * only ever overwrite the picture rows */
+        memset(larodInputAddr, LETTERBOX_PAD_VALUE, modelWidth * modelHeight * channels);
     }
     if (!createAndMapTmpFile(OBJECT_DETECTOR_OUT1_FILE_PATTERN, outputBufferSize, &larodOutput1Addr, &larodOutput1Fd)) {
         LOG_WARN("%s: Could not allocate output tensor\n", __func__);
@@ -1175,7 +1222,7 @@ cJSON* Model_Setup(void) {
         Model_Cleanup();
         return 0;
     }
-    if (!larodSetTensorFd(ppOutputTensors[0], larodInputFd, &error)) {
+    if (!larodSetTensorFd(ppOutputTensors[0], lbContentH ? ppLbFd : larodInputFd, &error)) {
         LOG_WARN("%s: Failed setting output tensor fd: %s\n", __func__, error->msg);
         larodClearError(&error);
         Model_Cleanup();

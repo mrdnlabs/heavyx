@@ -151,7 +151,15 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
     }
 
     /* Rendered here because the detections JSON dies with the hook. */
-    char* labels = render_yolo_labels(detections, modelWidth, modelHeight);
+    /* Labels must describe the saved full frame, so they need the same
+     * model->frame geometry as the overlay (letterbox padding included). */
+    cJSON* mcfg = ACAP_Get_Config("model");
+    cJSON* mj;
+    int lvw = (mcfg && (mj = cJSON_GetObjectItem(mcfg, "videoWidth")))  ? mj->valueint : modelWidth;
+    int lvh = (mcfg && (mj = cJSON_GetObjectItem(mcfg, "videoHeight"))) ? mj->valueint : modelHeight;
+    const char* lsm = (mcfg && (mj = cJSON_GetObjectItem(mcfg, "scaleModeName")) && mj->valuestring)
+                      ? mj->valuestring : "stretch";
+    char* labels = render_yolo_labels(detections, modelWidth, modelHeight, lvw, lvh, lsm);
 
     last_sd_output_time_ms = now_ts;
     if (any_event_active)

@@ -350,11 +350,18 @@ function mapModelToPct(x, y, w, h) {
   var mw = m.modelWidth || 640, mh = m.modelHeight || 640;
   var vw = m.videoWidth || mw, vh = m.videoHeight || mh;
   var sm = m.scaleModeName || "stretch";
-  /* Mirrors MAP.h: Model.c's larod preprocessing is a plain resize with no
-     padding, whatever scaleMode reports, so there is no letterbox pad to undo.
-     Keep this in step with MAP.h -- they must agree or the on-screen boxes and
-     the burned-in ones disagree. */
+  /* Mirrors MAP.h. Letterbox is real since 1.5.0: the picture fills the
+     model width and sits between padding bands. Prefer the exact values the
+     app publishes; the formula fallback is MAP_LetterboxContentH. Keep this
+     in step with MAP.h or the on-screen and burned-in boxes disagree. */
   var sx = vw / mw, sy = vh / mh, padY = 0;
+  if (sm.charAt(0) === "l") {
+    var ch = m.letterboxContentHeight || ((Math.floor(vh * mw / vw) >> 1) << 1);
+    if (ch > 0 && ch < mh) {
+      padY = (m.letterboxPadY != null && m.letterboxContentHeight) ? m.letterboxPadY : (mh - ch) >> 1;
+      sx = vw / mw; sy = vh / ch;
+    }
+  }
   return {
     x: (x * sx) / vw * 100, y: ((y - padY) * sy) / vh * 100,
     w: (w * sx) / vw * 100, h: ((h - 0) * sy) / vh * 100
@@ -364,9 +371,15 @@ function pctToModel(px, py) {              /* inverse, for AOI editing */
   var m = S.modelCfg || {};
   var mw = m.modelWidth || 640, mh = m.modelHeight || 640;
   var vw = m.videoWidth || mw, vh = m.videoHeight || mh;
-  /* Inverse of mapModelToPct, and it has to drop the letterbox branch for the
-     same reason: preprocessing never pads, so there is nothing to add back.
-     Leaving it in here would have made AOI edits land offset from the boxes. */
+  /* Inverse of mapModelToPct -- must undo exactly the same padding, or AOI
+     edits land offset from the boxes they are drawn against. */
+  if (sm.charAt(0) === "l") {
+    var ch = m.letterboxContentHeight || ((Math.floor(vh * mw / vw) >> 1) << 1);
+    if (ch > 0 && ch < mh) {
+      var padY = (m.letterboxPadY != null && m.letterboxContentHeight) ? m.letterboxPadY : (mh - ch) >> 1;
+      return { x: px / 100 * mw, y: py / 100 * ch + padY };
+    }
+  }
   return { x: px / 100 * mw, y: py / 100 * mh };
 }
 function modelToPctPoint(x, y) {

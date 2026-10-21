@@ -14,6 +14,7 @@
 #include "Output_helpers.h"
 #include "Model.h"
 #include "cJSON.h"
+#include "MAP.h"   /* header-only maths; deliberately no ACAP.h here */
 
 #define SD_FOLDER "/var/spool/storage/SD_DISK/heavyx"   ///< Directory for SD card crops
 
@@ -182,7 +183,8 @@ int save_yolo_labels_to_file(const char* path, const cJSON* detections, int mode
     return 1;
 }
 
-char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeight)
+char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeight,
+                         int videoWidth, int videoHeight, const char* scaleModeName)
 {
     size_t cap = 256, len = 0;
     char* out = (char*)malloc(cap);
@@ -192,6 +194,16 @@ char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeigh
      * negative sample, and those are exactly what the idle capture is for. */
     if (!detections || modelWidth <= 0 || modelHeight <= 0)
         return out;
+
+    /* Labels describe the SAVED image, which is the full video frame -- so
+     * map model coordinates through MAP, the same as the overlay and PTZ.
+     * Normalising by the model size was only correct while preprocessing was
+     * a plain stretch; with real letterboxing it would offset every training
+     * label by the padding and silently poison the dataset. */
+    int vw = videoWidth  > 0 ? videoWidth  : modelWidth;
+    int vh = videoHeight > 0 ? videoHeight : modelHeight;
+    const char* smode = scaleModeName ? scaleModeName : "stretch";
+    MAP_Transform map = MAP_Make(modelWidth, modelHeight, vw, vh, smode);
 
     const cJSON* det = detections->child;
     while (det) {
@@ -203,13 +215,22 @@ char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeigh
         if (labelObj && cJSON_IsString(labelObj) &&
             xObj && cJSON_IsNumber(xObj) && yObj && cJSON_IsNumber(yObj) &&
             wObj && cJSON_IsNumber(wObj) && hObj && cJSON_IsNumber(hObj)) {
-            double x = xObj->valuedouble, y = yObj->valuedouble;
-            double w = wObj->valuedouble, h = hObj->valuedouble;
+            /* to frame pixels, clipped to the frame (a box can reach into
+             * the padding at the top or bottom edge) */
+            double x0 = MAP_X(&map, xObj->valuedouble);
+            double y0 = MAP_Y(&map, yObj->valuedouble);
+            double x1 = x0 + MAP_W(&map, wObj->valuedouble);
+            double y1 = y0 + MAP_H(&map, hObj->valuedouble);
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > vw) x1 = vw;
+            if (y1 > vh) y1 = vh;
+            if (x1 - x0 < 1 || y1 - y0 < 1) { det = det->next; continue; }
             char line[128];
             int n = snprintf(line, sizeof(line), "%d %.6f %.6f %.6f %.6f\n",
                              Model_GetLabelIndex(labelObj->valuestring),
-                             (x + w * 0.5) / modelWidth, (y + h * 0.5) / modelHeight,
-                             w / modelWidth, h / modelHeight);
+                             (x0 + x1) * 0.5 / vw, (y0 + y1) * 0.5 / vh,
+                             (x1 - x0) / vw, (y1 - y0) / vh);
             if (n > 0 && n < (int)sizeof(line)) {
                 if (len + (size_t)n + 1 > cap) {
                     size_t ncap = (len + (size_t)n + 1) * 2;

@@ -39,6 +39,13 @@ PROMPTS = [
     ("semi truck", 3), ("pickup truck", 3),
     ("person", 4), ("construction worker", 4),
     ("bulldozer", 5), ("crawler dozer", 5),
+    # Crawler (track) loaders are labelled bulldozer by decision, 2026-10-21.
+    # The 12-class model has no loader-on-tracks class; visually it is a dozer
+    # (tracks, rear cab, low profile) carrying a bucket, so this is the class
+    # the model can learn it as. Probed on site: HeavyX saw nothing at any
+    # confidence down to 15%, while this auditor called it "crawler loader"
+    # 0.48 -- "bulldozer"/"crawler dozer" did not fire, hence these prompts.
+    ("crawler loader", 5), ("track loader", 5),
     ("road roller", 6), ("soil compactor", 6),
     ("mobile crane", 7),
     ("tower crane", 8),

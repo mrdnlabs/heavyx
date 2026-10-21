@@ -118,7 +118,11 @@ int  sd_is_busy(void);
  * is handed to the writer thread. Returns "" when there are no detections,
  * which is a valid negative sample rather than an error.
  */
-char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeight);
+/* Geometry comes from the caller (the model config) rather than being read
+ * here: this file must not include ACAP.h, whose fcgi_stdio.h silently
+ * remaps fopen/fwrite to FastCGI wrappers -- including the SD writer's. */
+char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeight,
+                         int videoWidth, int videoHeight, const char* scaleModeName);
 
 /**
  * @brief Start/stop the background SD capture writer thread.

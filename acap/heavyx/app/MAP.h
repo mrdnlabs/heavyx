@@ -30,6 +30,17 @@ typedef struct {
 
 /* scaleMode string as reported in the model config: "stretch" | "crop" |
  * "letterbox" (Model.c scaleModeName). Unknown strings fall back to stretch. */
+/* Height of the picture inside a letterboxed model input: the video frame
+ * fitted to the model's full width, floored to an even number (larod wants
+ * even sizes). Model.c sizes the preprocessing output with this and MAP_Make
+ * undoes it with this, so the two can never disagree about the padding.
+ * 1136x640 into 640 wide -> 360, padded 140 top and bottom. */
+static inline int MAP_LetterboxContentH(int model_w, int video_w, int video_h) {
+    if (model_w <= 0 || video_w <= 0 || video_h <= 0) return 0;
+    int h = (int)((long)video_h * model_w / video_w);
+    return h & ~1;
+}
+
 static inline MAP_Transform MAP_Make(int model_w, int model_h,
                                      int video_w, int video_h,
                                      const char *scale_mode_name) {
@@ -42,24 +53,24 @@ static inline MAP_Transform MAP_Make(int model_w, int model_h,
     t.pad_y = 0.0;
     t.sx = (double)t.video_w / t.model_w;
     t.sy = (double)t.video_h / t.model_h;
-    /* No letterbox branch, deliberately.
+    /* Letterbox is real since 1.5.0: Model.c resizes the frame to fill the
+     * model's width at the correct aspect and pastes it between bands of
+     * padding, instead of squashing 16:9 into a square. Undo exactly that.
      *
-     * Model.c feeds larod a preprocessing map built only from
-     *   image.input.size  = video_w x video_h
-     *   image.output.size = model_w x model_h
-     * with no crop or pad parameters, so larod does a plain anisotropic
-     * resize no matter what scaleMode says. preprocess.c does implement a
-     * real letterbox, but nothing wires it into this path.
-     *
-     * Treating letterbox as a padded fit here subtracted ~140 model px of
-     * padding that preprocessing never added, lifting every box ~194 px up a
-     * 2160-tall frame. Measured on the camera: with the padding correction a
-     * box landed at y=643, without it at y=834, and the machine was at ~837.
-     * Boxes drew in the sky and treeline, flickering with each detection.
-     *
-     * If true letterboxing is wired into ppMap later, this has to gain the
-     * padding back -- along with the JS mirror in html/index.html. */
-    (void)scale_mode_name;
+     * (Before 1.5.0 "letterbox" only meant a 16:9 analysis stream that was
+     * still stretched, and this branch was removed because it subtracted
+     * padding that did not exist -- boxes drew ~194 px high on a 2160 frame.
+     * The padding now exists, so the branch is back, computed from the same
+     * MAP_LetterboxContentH that sizes it.) */
+    if (scale_mode_name && scale_mode_name[0] == 'l') {
+        int ch = MAP_LetterboxContentH(t.model_w, t.video_w, t.video_h);
+        if (ch > 0 && ch < t.model_h) {
+            t.letterbox = 1;
+            t.pad_y = (double)((t.model_h - ch) / 2);   /* integer, as in Model.c */
+            t.sx = (double)t.video_w / t.model_w;
+            t.sy = (double)t.video_h / ch;
+        }
+    }
     return t;
 }
 
