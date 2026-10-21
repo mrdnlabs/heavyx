@@ -8,7 +8,7 @@
             "embeddedSdkVersion": "3.0",
             "vendorUrl": "https://github.com/mrdnlabs/heavyx",
             "runMode": "respawn",
-            "version": "1.4.0"
+            "version": "1.4.1"
         },
         "configuration": {
             "settingPage": "index.html",

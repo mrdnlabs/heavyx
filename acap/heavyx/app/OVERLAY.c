@@ -20,12 +20,6 @@
 #include "MAP.h"
 #include "OVERLAY.h"
 
-/* Render-trace limits. Deliberately small: the trace exists to catch a few
- * hundred render calls right after start-up, not to run alongside the app.
- * Whichever limit trips first shuts it off permanently. */
-#define TRACE_WINDOW_US  (4 * G_USEC_PER_SEC)   /* 4 seconds */
-#define TRACE_MAX_CALLS  120                    /* hard cap, whatever the rate */
-
 
 #define MAX_DETS 32
 
@@ -181,53 +175,6 @@ static void render_cb(gpointer rendering_context, gint id,
     MAP_Transform map = MAP_Make(model_w, model_h, vw, vh, smode);
     double fx = (double)overlay_width / (vw > 0 ? vw : 1);
     double fy = (double)overlay_height / (vh > 0 ? vh : 1);
-
-    /* Bounded render trace.
-     *
-     * Logs EVERY render callback -- every surface, every id, detections or
-     * not -- because the previous version sampled one render in 150 and only
-     * when detections existed, which is exactly how whatever draws the stray
-     * box kept slipping past. The 4K surface computes rectangles that sit
-     * correctly on the machines, yet a small near-stationary box reaches the
-     * stream, so some surface we have never logged is drawing.
-     *
-     * Strictly bounded on BOTH time and call count, then off for good: this
-     * fires per stream per frame, so unbounded it would bury syslog within
-     * seconds and roll the very lines we want off the end. */
-    {
-        static gint64 trace_t0 = 0;
-        static int    trace_n = 0, trace_off = 0;
-        if (!trace_off) {
-            gint64 now_us = g_get_monotonic_time();
-            if (trace_t0 == 0) trace_t0 = now_us;
-            if (now_us - trace_t0 > TRACE_WINDOW_US || trace_n >= TRACE_MAX_CALLS) {
-                trace_off = 1;
-                syslog(LOG_INFO, "overlay trace: closed after %d calls / %.1fs",
-                       trace_n, (now_us - trace_t0) / 1e6);
-            } else {
-                trace_n++;
-                syslog(LOG_INFO,
-                       "overlay trace %03d id=%d(%s) surface=%dx%d stream=%dx%d rot=%d "
-                       "dets=%d skipped=%d video=%dx%d fx=%.3f fy=%.3f",
-                       trace_n, id,
-                       id == boxes_id ? "boxes" : (id == text_id ? "text" : "?"),
-                       overlay_width, overlay_height,
-                       stream ? stream->width : -1, stream ? stream->height : -1,
-                       stream ? stream->rotation : -1, snapshot_n,
-                       (overlay_width < 320 || overlay_height < 180) ? 1 : 0,
-                       vw, vh, fx, fy);
-                for (int i = 0; i < snapshot_n && i < 3; i++) {
-                    ovl_det_t *d = &snapshot[i];
-                    syslog(LOG_INFO,
-                           "overlay trace %03d   det[%d] %s model=[%.0f,%.0f,%.0f,%.0f]"
-                           " rect=[%.1f,%.1f,%.1f,%.1f]",
-                           trace_n, i, d->label, d->x, d->y, d->w, d->h,
-                           MAP_X(&map, d->x) * fx, MAP_Y(&map, d->y) * fy,
-                           MAP_W(&map, d->w) * fx, MAP_H(&map, d->h) * fy);
-                }
-            }
-        }
-    }
 
     if (id == boxes_id) {
         /* clear with transparent palette index */
