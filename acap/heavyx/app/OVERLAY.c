@@ -101,18 +101,49 @@ static void check_thread(void) {
     }
 }
 
-static void adjustment_cb(gint id, struct axoverlay_stream_data *stream,
-                          enum axoverlay_position_type *postype,
-                          gfloat *overlay_x, gfloat *overlay_y,
-                          gint *overlay_width, gint *overlay_height,
-                          gpointer user_data) {
-    (void)id; (void)postype; (void)overlay_x; (void)overlay_y; (void)user_data;
-    *overlay_width = stream->width;
-    *overlay_height = stream->height;
-    if (stream->rotation == 90 || stream->rotation == 270) {
-        *overlay_width = stream->height;
-        *overlay_height = stream->width;
+/* ------------------------------------------------- burn-in resolution gate
+ * Burn-in is off by default (boxes are always drawn by the web UI) and, when
+ * on, writes into exactly ONE stream resolution: overlay.resolution.
+ *
+ * Why only one. axoverlay calls render_cb once per stream it chooses to
+ * render, but not for every stream that ends up carrying the overlay. On this
+ * camera the browser's 1920x1080 view never got a callback at all, yet showed
+ * boxes at exactly half scale (measured 0.49-0.52 on three objects) -- the
+ * compositor derived its overlay from another surface. Our geometry was
+ * correct on every surface we did render. Drawing only where the stream is
+ * the one asked for, and clearing every other surface, leaves nothing wrong
+ * for the compositor to derive from. */
+static int  burn_w = 0, burn_h = 0;
+static int  seen_w[8], seen_h[8], seen_n = 0;
+static char streams_seen[160] = "";
+
+static void clear_surface(cairo_t *ctx, gint id, int w, int h) {
+    cairo_set_operator(ctx, CAIRO_OPERATOR_SOURCE);
+    if (id == boxes_id) {
+        double t = index2cairo(COL_NONE);
+        cairo_set_source_rgba(ctx, t, t, t, t);
+    } else {
+        cairo_set_source_rgba(ctx, 0, 0, 0, 0);
     }
+    cairo_rectangle(ctx, 0, 0, w, h);
+    cairo_fill(ctx);
+}
+
+/* Record each stream size axoverlay actually renders for, once. Published as
+ * overlay.streams so the UI can show which resolutions burn-in can target --
+ * picking one that never gets a callback would silently draw nothing. */
+static void note_stream(int w, int h) {
+    for (int i = 0; i < seen_n; i++)
+        if (seen_w[i] == w && seen_h[i] == h) return;
+    if (seen_n >= (int)(sizeof(seen_w) / sizeof(seen_w[0]))) return;
+    seen_w[seen_n] = w;
+    seen_h[seen_n] = h;
+    seen_n++;
+    char add[24];
+    snprintf(add, sizeof(add), "%s%dx%d", streams_seen[0] ? "," : "", w, h);
+    strncat(streams_seen, add, sizeof(streams_seen) - strlen(streams_seen) - 1);
+    ACAP_STATUS_SetString("overlay", "streams", streams_seen);
+    syslog(LOG_INFO, "overlay: renders for stream %dx%d", w, h);
 }
 
 static void render_cb(gpointer rendering_context, gint id,
@@ -121,10 +152,20 @@ static void render_cb(gpointer rendering_context, gint id,
                       gfloat overlay_x, gfloat overlay_y,
                       gint overlay_width, gint overlay_height,
                       gpointer user_data) {
-    (void)stream; (void)postype; (void)overlay_x; (void)overlay_y;
+    (void)postype; (void)overlay_x; (void)overlay_y;
     (void)user_data;
     check_thread();
     cairo_t *ctx = rendering_context;
+
+    int sw = stream ? stream->width  : overlay_width;
+    int sh = stream ? stream->height : overlay_height;
+    note_stream(sw, sh);
+    int burn_here = burn_w > 0 &&
+                    ((sw == burn_w && sh == burn_h) || (sw == burn_h && sh == burn_w));
+    if (!burn_here) {
+        clear_surface(ctx, id, overlay_width, overlay_height);
+        return;
+    }
 
     /* surface has the video aspect: map modelâ†’video, then videoâ†’surface */
     cJSON *modelCfg = ACAP_Get_Config("model");
@@ -166,11 +207,13 @@ static void render_cb(gpointer rendering_context, gint id,
             } else {
                 trace_n++;
                 syslog(LOG_INFO,
-                       "overlay trace %03d id=%d(%s) surface=%dx%d dets=%d skipped=%d "
-                       "video=%dx%d fx=%.3f fy=%.3f",
+                       "overlay trace %03d id=%d(%s) surface=%dx%d stream=%dx%d rot=%d "
+                       "dets=%d skipped=%d video=%dx%d fx=%.3f fy=%.3f",
                        trace_n, id,
                        id == boxes_id ? "boxes" : (id == text_id ? "text" : "?"),
-                       overlay_width, overlay_height, snapshot_n,
+                       overlay_width, overlay_height,
+                       stream ? stream->width : -1, stream ? stream->height : -1,
+                       stream ? stream->rotation : -1, snapshot_n,
                        (overlay_width < 320 || overlay_height < 180) ? 1 : 0,
                        vw, vh, fx, fy);
                 for (int i = 0; i < snapshot_n && i < 3; i++) {
@@ -300,42 +343,68 @@ static void render_cb(gpointer rendering_context, gint id,
     }
 }
 
-int OVERLAY_Init(cJSON *settings) {
-    main_thread = g_thread_self();
+/* ------------------------------------------------------------ lifecycle
+ * Settings changes do not restart the app (main.c's ConfigUpdate is a
+ * no-op), so the burn-in switch is reconciled live from OVERLAY_Update: turn
+ * it on and the overlays are created on the next frame, turn it off and they
+ * are destroyed. Off means no overlays exist at all -- nothing for the
+ * compositor to derive from, and no full-resolution Cairo redraws twice a
+ * frame that nobody is looking at. */
+static int    backend_ready = 0;
+static int    ovl_maxw = 1920, ovl_maxh = 1080;
+static gint64 last_start_try = 0;
+static int    pub_en = -1, pub_ok = -1, pub_w = -1, pub_h = -1;
 
-    cJSON *ovl = settings ? cJSON_GetObjectItem(settings, "overlay") : NULL;
-    overlay_enabled = 1;
-    if (ovl) {
-        cJSON *j;
-        if ((j = cJSON_GetObjectItem(ovl, "enabled")))
-            overlay_enabled = cJSON_IsTrue(j);
-        if ((j = cJSON_GetObjectItem(ovl, "labels")))
-            labels_enabled = cJSON_IsTrue(j);
-        if ((j = cJSON_GetObjectItem(ovl, "stats")))
-            stats_enabled = cJSON_IsTrue(j);
+static void read_overlay_cfg(int *en, int *w, int *h) {
+    *en = 0; *w = 0; *h = 0;
+    cJSON *s = ACAP_Get_Config("settings");
+    cJSON *o = s ? cJSON_GetObjectItem(s, "overlay") : NULL;
+    if (!o) return;
+    cJSON *j;
+    if ((j = cJSON_GetObjectItem(o, "enabled"))) *en = cJSON_IsTrue(j);
+    if ((j = cJSON_GetObjectItem(o, "labels")))  labels_enabled = cJSON_IsTrue(j);
+    if ((j = cJSON_GetObjectItem(o, "stats")))   stats_enabled  = cJSON_IsTrue(j);
+    if ((j = cJSON_GetObjectItem(o, "resolution")) && cJSON_IsString(j) &&
+        sscanf(j->valuestring, "%dx%d", w, h) != 2) {
+        *w = 0; *h = 0;
     }
-    ACAP_STATUS_SetBool("overlay", "enabled", overlay_enabled);
-    ACAP_STATUS_SetBool("overlay", "created", 0);
-    if (!overlay_enabled) {
-        syslog(LOG_INFO, "overlay disabled in settings â€” skipping creation");
-        return 0;
-    }
+}
 
+/* Only on change: this runs every frame and the status setters allocate. */
+static void publish_state(int en) {
+    if (en == pub_en && overlay_ok == pub_ok && burn_w == pub_w && burn_h == pub_h)
+        return;
+    pub_en = en; pub_ok = overlay_ok; pub_w = burn_w; pub_h = burn_h;
+    char res[32] = "";
+    if (burn_w > 0) snprintf(res, sizeof(res), "%dx%d", burn_w, burn_h);
+    ACAP_STATUS_SetBool("overlay", "enabled", en);
+    ACAP_STATUS_SetBool("overlay", "created", overlay_ok);
+    ACAP_STATUS_SetString("overlay", "state",
+                          !en ? "off" : (overlay_ok ? "on" : "failed"));
+    ACAP_STATUS_SetString("overlay", "resolution", res);
+}
+
+static int backend_init(void) {
+    if (backend_ready) return 0;
     /* fontconfig cache location must exist before axoverlay/cairo text */
     char cache[256];
     snprintf(cache, sizeof(cache), "%slocaldata", ACAP_FILE_AppPath());
     setenv("XDG_CACHE_HOME", cache, 1);
 
     if (!axoverlay_is_backend_supported(AXOVERLAY_CAIRO_IMAGE_BACKEND)) {
-        syslog(LOG_WARNING, "axoverlay cairo backend unsupported â€” no overlay");
+        syslog(LOG_WARNING, "axoverlay cairo backend unsupported — no overlay");
         return -1;
     }
-
     GError *err = NULL;
     struct axoverlay_settings ax = {0};
     axoverlay_init_axoverlay_settings(&ax);
     ax.render_callback = render_cb;
-    ax.adjustment_callback = adjustment_cb;
+    /* No adjustment callback: scale_to_stream sizes the surface per stream
+     * on its own (render_cb sees surface == stream for every stream it
+     * renders), and running both made the sizing harder to reason about
+     * without fixing anything. Correct placement comes from the resolution
+     * gate in render_cb instead. */
+    ax.adjustment_callback = NULL;
     ax.select_callback = NULL;
     ax.backend = AXOVERLAY_CAIRO_IMAGE_BACKEND;
     axoverlay_init(&ax, &err);
@@ -345,27 +414,31 @@ int OVERLAY_Init(cJSON *settings) {
         return -1;
     }
     set_palette();
-
-    gint maxw = axoverlay_get_max_resolution_width(1, &err);
+    gint mw = axoverlay_get_max_resolution_width(1, &err);
     g_clear_error(&err);
-    gint maxh = axoverlay_get_max_resolution_height(1, &err);
+    gint mh = axoverlay_get_max_resolution_height(1, &err);
     g_clear_error(&err);
-    if (maxw <= 0) maxw = 1920;
-    if (maxh <= 0) maxh = 1080;
+    if (mw > 0) ovl_maxw = mw;
+    if (mh > 0) ovl_maxh = mh;
+    backend_ready = 1;
+    return 0;
+}
 
+static void overlay_start(void) {
+    if (overlay_ok || backend_init() != 0) return;
+    GError *err = NULL;
     struct axoverlay_overlay_data data;
     axoverlay_init_overlay_data(&data);
     data.postype = AXOVERLAY_CUSTOM_NORMALIZED;
     data.anchor_point = AXOVERLAY_ANCHOR_CENTER;
     data.x = 0.0;
     data.y = 0.0;
-    data.width = maxw;
-    data.height = maxh;
-    /* HeavyX fix: with scale_to_stream FALSE the overlay is a fixed
-     * max-resolution canvas, and AXIS OS 12.11's overlayd rejects it with
-     * "Failed to add overlay, error code -3: No such stream" whenever no
-     * stream matches that exact size. Scaling to the stream makes the overlay
-     * attach to whatever resolution is actually running. */
+    data.width = ovl_maxw;
+    data.height = ovl_maxh;
+    /* With scale_to_stream FALSE the overlay is a fixed max-resolution
+     * canvas, and AXIS OS 12.11's overlayd rejects it with "Failed to add
+     * overlay, error code -3: No such stream" whenever no stream matches that
+     * exact size. */
     data.scale_to_stream = TRUE;
 
     data.colorspace = AXOVERLAY_COLORSPACE_4BIT_PALETTE;
@@ -375,7 +448,6 @@ int OVERLAY_Init(cJSON *settings) {
         g_clear_error(&err);
         boxes_id = -1;
     }
-
     data.colorspace = AXOVERLAY_COLORSPACE_ARGB32;
     text_id = axoverlay_create_overlay(&data, NULL, &err);
     if (err) {
@@ -383,19 +455,57 @@ int OVERLAY_Init(cJSON *settings) {
         g_clear_error(&err);
         text_id = -1;
     }
-
     overlay_ok = (boxes_id > 0 || text_id > 0);
-    ACAP_STATUS_SetBool("overlay", "created", overlay_ok);
-    syslog(LOG_INFO, "overlay init: boxes_id=%d text_id=%d max=%dx%d",
-           boxes_id, text_id, maxw, maxh);
-
+    syslog(LOG_INFO, "overlay on: burn-in at %dx%d (boxes_id=%d text_id=%d)",
+           burn_w, burn_h, boxes_id, text_id);
     axoverlay_redraw(&err);
     g_clear_error(&err);
-    return overlay_ok ? 0 : -1;
+}
+
+static void overlay_stop(void) {
+    GError *err = NULL;
+    if (boxes_id > 0) { axoverlay_destroy_overlay(boxes_id, &err); g_clear_error(&err); }
+    if (text_id > 0)  { axoverlay_destroy_overlay(text_id, &err);  g_clear_error(&err); }
+    boxes_id = text_id = -1;
+    overlay_ok = 0;
+    snapshot_n = 0;
+    seen_n = 0;
+    streams_seen[0] = 0;
+    ACAP_STATUS_SetString("overlay", "streams", "");
+    syslog(LOG_INFO, "overlay off: burn-in disabled, overlays destroyed");
+}
+
+int OVERLAY_Init(cJSON *settings) {
+    (void)settings;   /* read live via ACAP_Get_Config so later edits apply */
+    main_thread = g_thread_self();
+    int en, w, h;
+    read_overlay_cfg(&en, &w, &h);
+    burn_w = w; burn_h = h;
+    overlay_enabled = en;
+    if (en) overlay_start();
+    else syslog(LOG_INFO, "overlay: burn-in off (default) — boxes in web UI only");
+    publish_state(en);
+    return 0;
 }
 
 void OVERLAY_Update(cJSON *detections, int modelWidth, int modelHeight) {
+    int en, w, h;
+    read_overlay_cfg(&en, &w, &h);
+    burn_w = w; burn_h = h;
+    overlay_enabled = en;
+    if (en && !overlay_ok) {
+        /* throttled: if overlayd refuses, do not hammer it every frame */
+        gint64 now = g_get_monotonic_time();
+        if (now - last_start_try > 10 * G_USEC_PER_SEC) {
+            last_start_try = now;
+            overlay_start();
+        }
+    } else if (!en && overlay_ok) {
+        overlay_stop();
+    }
+    publish_state(en);
     if (!overlay_ok) return;
+
     model_w = modelWidth;
     model_h = modelHeight;
     int n = 0;
@@ -405,23 +515,23 @@ void OVERLAY_Update(cJSON *detections, int modelWidth, int modelHeight) {
         cJSON *c = cJSON_GetObjectItem(d, "c");
         cJSON *x = cJSON_GetObjectItem(d, "x");
         cJSON *y = cJSON_GetObjectItem(d, "y");
-        cJSON *w = cJSON_GetObjectItem(d, "w");
-        cJSON *h = cJSON_GetObjectItem(d, "h");
-        if (!label || !label->valuestring || !x || !y || !w || !h) continue;
+        cJSON *bw = cJSON_GetObjectItem(d, "w");
+        cJSON *bh = cJSON_GetObjectItem(d, "h");
+        if (!label || !label->valuestring || !x || !y || !bw || !bh) continue;
         ovl_det_t *o = &snapshot[n++];
         snprintf(o->label, sizeof(o->label), "%s", label->valuestring);
         o->conf = c ? c->valueint : 0;
         o->x = x->valuedouble;
         o->y = y->valuedouble;
-        o->w = w->valuedouble;
-        o->h = h->valuedouble;
+        o->w = bw->valuedouble;
+        o->h = bh->valuedouble;
     }
     snapshot_n = n;
 
     GError *err = NULL;
     axoverlay_redraw(&err);
     if (err) {
-        /* overlayd may be restarting â€” transient, never fatal */
+        /* overlayd may be restarting — transient, never fatal */
         static int logged = 0;
         if (logged++ < 5)
             syslog(LOG_WARNING, "axoverlay_redraw: %s", err->message);
@@ -437,9 +547,7 @@ void OVERLAY_SetStats(const char *line) {
 }
 
 void OVERLAY_Cleanup(void) {
-    GError *err = NULL;
-    if (boxes_id > 0) { axoverlay_destroy_overlay(boxes_id, &err); g_clear_error(&err); }
-    if (text_id > 0) { axoverlay_destroy_overlay(text_id, &err); g_clear_error(&err); }
-    if (overlay_ok) axoverlay_cleanup();
-    overlay_ok = 0;
+    if (overlay_ok) overlay_stop();
+    if (backend_ready) axoverlay_cleanup();
+    backend_ready = 0;
 }

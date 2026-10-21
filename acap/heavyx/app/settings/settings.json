@@ -82,9 +82,10 @@
         "zoneFarPct": 100
     },
     "overlay": {
-        "enabled": true,
+        "enabled": false,
         "labels": true,
-        "stats": true
+        "stats": true,
+        "resolution": "3840x2160"
     },
     "ptz_zone": {
         "enabled": false,

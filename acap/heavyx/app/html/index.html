@@ -278,6 +278,24 @@ background:#0a0a0a;transition:left .2s}
         <div class="mono" id="mqttLine" style="font-size:10px;color:var(--muted);margin-top:2px">—</div></div>
         <span class="mono" id="mqttBadge" style="font:600 9px 'JetBrains Mono',monospace;border:1px solid #3a3830;color:var(--muted);padding:3px 7px;letter-spacing:.08em">…</span>
       </div>
+      <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font:600 12px 'Archivo',sans-serif;letter-spacing:.04em">Burn-in overlay</span>
+          <label style="display:flex;gap:6px;align-items:center;font:400 10.5px 'Archivo',sans-serif;color:var(--muted)">
+            <input type="checkbox" id="burnOn"> burn boxes into video
+          </label>
+        </div>
+        <div class="mono" style="font-size:10px;line-height:1.6;color:var(--muted);margin-top:6px">Off by default — boxes always show here in the app. Burn-in writes them into one stream resolution only, for recordings or a VMS that can't draw its own. Every other resolution stays clean.</div>
+        <div style="display:flex;gap:10px;align-items:center;margin-top:8px">
+          <span class="mono" style="font-size:10px;color:var(--muted)">resolution</span>
+          <select id="burnRes" class="mono" style="font-size:11px;background:var(--line2);color:#c9c4b8;border:1px solid var(--line2);padding:3px 6px"></select>
+        </div>
+        <div style="display:flex;gap:14px;margin-top:8px">
+          <label style="display:flex;gap:6px;align-items:center;font:400 10.5px 'Archivo',sans-serif;color:var(--muted)"><input type="checkbox" id="burnLabels"> labels</label>
+          <label style="display:flex;gap:6px;align-items:center;font:400 10.5px 'Archivo',sans-serif;color:var(--muted)"><input type="checkbox" id="burnStats"> stats footer</label>
+        </div>
+        <div class="mono" id="burnState" style="font-size:10px;line-height:1.6;color:var(--dim);margin-top:8px"></div>
+      </div>
       <div id="outRows"></div>
       <div class="mono" style="font-size:10px;line-height:1.6;color:var(--dim);margin-top:8px">Events feed VMS recording rules; crops feed off-camera pipelines. Configure on the <a href="mqtt.html">MQTT</a> and <a href="cropping.html">Cropping</a> pages.</div>
     </div>
@@ -353,6 +371,62 @@ function savePtz(mut) {
   mut(p);
   S.settings.ptz = p;
   return saveSettings({ ptz: p });
+}
+/* Burn-in. Whole overlay object every time, for the same replace-not-merge
+   reason as ptz/ptz_zone. The app reconciles it live -- no restart. */
+function saveOverlay(mut) {
+  var o = JSON.parse(JSON.stringify((S.settings && S.settings.overlay) || {}));
+  mut(o);
+  S.settings.overlay = o;
+  renderBurn();
+  return saveSettings({ overlay: o });
+}
+function renderBurn() {
+  var o = (S.settings && S.settings.overlay) || {};
+  if ($("burnOn")) $("burnOn").checked = !!o.enabled;
+  if ($("burnLabels")) $("burnLabels").checked = o.labels !== false;
+  if ($("burnStats")) $("burnStats").checked = o.stats !== false;
+  var sel = $("burnRes");
+  if (sel && o.resolution) sel.value = o.resolution;
+}
+/* Offer the camera's own resolution list rather than a hard-coded one. */
+function loadBurnResolutions() {
+  var fill = function (list) {
+    var sel = $("burnRes"); if (!sel) return;
+    sel.innerHTML = list.map(function (r) {
+      return '<option value="' + r + '">' + r + "</option>";
+    }).join("");
+    renderBurn();
+  };
+  fetch("/axis-cgi/param.cgi?action=list&group=Properties.Image.Resolution",
+        { credentials: "same-origin" })
+    .then(function (r) { return r.text(); })
+    .then(function (t) {
+      var m = t.match(/Resolution=([^\r\n]+)/);
+      fill(m ? m[1].split(",") : ["3840x2160", "1920x1080", "1280x720", "640x360"]);
+    })
+    .catch(function () { fill(["3840x2160", "1920x1080", "1280x720", "640x360"]); });
+}
+/* Status line: what is actually happening, including which stream sizes the
+   compositor renders for -- a resolution nobody streams at burns nothing. */
+function renderBurnState(ov) {
+  var el = $("burnState"); if (!el) return;
+  var st = ov.state || (ov.created ? "on" : "off");
+  var seen = ov.streams ? ov.streams.split(",") : [];
+  var res = ov.resolution || "";
+  var txt;
+  if (st === "off") txt = "OFF — nothing is written into the video.";
+  else if (st === "failed") txt = "FAILED — the overlay service refused; retrying every 10 s.";
+  else {
+    txt = "ON at " + res + ".";
+    if (seen.length) {
+      txt += "  Streams rendering now: " + seen.join(", ") + ".";
+      if (res && seen.indexOf(res) < 0)
+        txt += "  Nothing is streaming at " + res + " yet, so nothing is burned.";
+    }
+  }
+  el.textContent = txt;
+  el.style.color = st === "failed" ? "var(--fail)" : "var(--dim)";
 }
 /* Sends the WHOLE ptz_zone object every time, on purpose: a settings POST
    replaces a nested object rather than merging into it, so posting a subset
@@ -442,6 +516,7 @@ function initFromSettings() {
   $("speedLbl").textContent = spd;
   renderSpeedZones(spd);
   renderZone();
+  loadBurnResolutions();
   var prio = (ptz.priority || []).slice();
   S.enabledSet = new Set(prio);
   S.displayOrder = prio.concat(S.allLabels.filter(function (l) { return prio.indexOf(l) < 0; }));
@@ -516,7 +591,10 @@ function render() {
   /* health lights */
   $("dotModel").style.background = fault ? "var(--fail)" : "var(--ok)";
   $("dotModel").style.animation = fault ? "hxPulse 1.4s infinite" : "none";
-  $("dotOverlay").style.background = overlay.created ? "var(--ok)" : "#3a3830";
+  /* off is a normal state now (the default), so it reads grey, not as fault */
+  $("dotOverlay").style.background =
+    overlay.state === "failed" ? "var(--fail)" : overlay.created ? "var(--ok)" : "#3a3830";
+  renderBurnState(overlay);
   $("dotPtz").style.background = !supported ? "#3a3830" : tracking ? "var(--accent)" : "var(--ok)";
   $("dotPtz").style.animation = tracking ? "hxPulse 1.4s infinite" : "none";
   $("msLbl").textContent = fault ? "—" : Math.round(model.averageTime || 0) + " MS";
@@ -797,6 +875,23 @@ $("speedRange").addEventListener("input", function () {
 $("speedRange").addEventListener("change", function () {
   var v = +this.value;
   savePtz(function (p) { p.moveSpeed = v; });
+});
+
+$("burnOn").addEventListener("change", function () {
+  var v = this.checked;
+  saveOverlay(function (o) { o.enabled = v; });
+});
+$("burnRes").addEventListener("change", function () {
+  var v = this.value;
+  saveOverlay(function (o) { o.resolution = v; });
+});
+$("burnLabels").addEventListener("change", function () {
+  var v = this.checked;
+  saveOverlay(function (o) { o.labels = v; });
+});
+$("burnStats").addEventListener("change", function () {
+  var v = this.checked;
+  saveOverlay(function (o) { o.stats = v; });
 });
 
 $("zoneOn").addEventListener("change", function () {
