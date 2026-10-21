@@ -20,6 +20,13 @@
 #include "MAP.h"
 #include "OVERLAY.h"
 
+/* Render-trace limits. Deliberately small: the trace exists to catch a few
+ * hundred render calls right after start-up, not to run alongside the app.
+ * Whichever limit trips first shuts it off permanently. */
+#define TRACE_WINDOW_US  (4 * G_USEC_PER_SEC)   /* 4 seconds */
+#define TRACE_MAX_CALLS  120                    /* hard cap, whatever the rate */
+
+
 #define MAX_DETS 32
 
 typedef struct {
@@ -134,6 +141,51 @@ static void render_cb(gpointer rendering_context, gint id,
     double fx = (double)overlay_width / (vw > 0 ? vw : 1);
     double fy = (double)overlay_height / (vh > 0 ? vh : 1);
 
+    /* Bounded render trace.
+     *
+     * Logs EVERY render callback -- every surface, every id, detections or
+     * not -- because the previous version sampled one render in 150 and only
+     * when detections existed, which is exactly how whatever draws the stray
+     * box kept slipping past. The 4K surface computes rectangles that sit
+     * correctly on the machines, yet a small near-stationary box reaches the
+     * stream, so some surface we have never logged is drawing.
+     *
+     * Strictly bounded on BOTH time and call count, then off for good: this
+     * fires per stream per frame, so unbounded it would bury syslog within
+     * seconds and roll the very lines we want off the end. */
+    {
+        static gint64 trace_t0 = 0;
+        static int    trace_n = 0, trace_off = 0;
+        if (!trace_off) {
+            gint64 now_us = g_get_monotonic_time();
+            if (trace_t0 == 0) trace_t0 = now_us;
+            if (now_us - trace_t0 > TRACE_WINDOW_US || trace_n >= TRACE_MAX_CALLS) {
+                trace_off = 1;
+                syslog(LOG_INFO, "overlay trace: closed after %d calls / %.1fs",
+                       trace_n, (now_us - trace_t0) / 1e6);
+            } else {
+                trace_n++;
+                syslog(LOG_INFO,
+                       "overlay trace %03d id=%d(%s) surface=%dx%d dets=%d skipped=%d "
+                       "video=%dx%d fx=%.3f fy=%.3f",
+                       trace_n, id,
+                       id == boxes_id ? "boxes" : (id == text_id ? "text" : "?"),
+                       overlay_width, overlay_height, snapshot_n,
+                       (overlay_width < 320 || overlay_height < 180) ? 1 : 0,
+                       vw, vh, fx, fy);
+                for (int i = 0; i < snapshot_n && i < 3; i++) {
+                    ovl_det_t *d = &snapshot[i];
+                    syslog(LOG_INFO,
+                           "overlay trace %03d   det[%d] %s model=[%.0f,%.0f,%.0f,%.0f]"
+                           " rect=[%.1f,%.1f,%.1f,%.1f]",
+                           trace_n, i, d->label, d->x, d->y, d->w, d->h,
+                           MAP_X(&map, d->x) * fx, MAP_Y(&map, d->y) * fy,
+                           MAP_W(&map, d->w) * fx, MAP_H(&map, d->h) * fy);
+                }
+            }
+        }
+    }
+
     if (id == boxes_id) {
         /* clear with transparent palette index */
         cairo_set_operator(ctx, CAIRO_OPERATOR_SOURCE);
@@ -142,16 +194,48 @@ static void render_cb(gpointer rendering_context, gint id,
         cairo_rectangle(ctx, 0, 0, overlay_width, overlay_height);
         cairo_fill(ctx);
 
-        double lw = overlay_height / 270.0;
-        if (lw < 2) lw = 2;
+        /* axoverlay renders this callback once per attached stream, and on
+         * this camera one of them is a 112x60 thumbnail (confirmed in the
+         * render log). A 2px floor on a 60px-tall surface is a stroke a third
+         * as thick as the whole box, which scale_to_stream then magnifies
+         * into the blocky, mis-scaled ghost box visible in the video. Below a
+         * usable size there is nothing worth drawing, so skip the stream
+         * entirely rather than smear it. */
+        if (overlay_width < 320 || overlay_height < 180)
+            return;
+
+        /* Thicker than it looks necessary: this surface is the sensor's full
+         * 3840x2160 and scale_to_stream shrinks it to whatever the viewer is
+         * watching, so a stroke sized for the surface arrives on screen
+         * divided by that ratio. /270 was landing near one display pixel. */
+        double lw = overlay_height / 180.0;
+        if (lw < 3) lw = 3;
         cairo_set_line_width(ctx, lw);
         for (int i = 0; i < snapshot_n; i++) {
             ovl_det_t *d = &snapshot[i];
             double col = index2cairo(class_color(d->label));
             cairo_set_source_rgba(ctx, col, col, col, col);
-            cairo_rectangle(ctx,
-                            MAP_X(&map, d->x) * fx, MAP_Y(&map, d->y) * fy,
-                            MAP_W(&map, d->w) * fx, MAP_H(&map, d->h) * fy);
+
+            /* Clamp to the surface. A machine against the frame edge yields a
+             * detection at or past x=0 (seen live: x=-2), and an unclamped
+             * rectangle runs off the surface so Cairo draws only the sides
+             * that survive -- which is why edge detections appeared as an
+             * L of two strokes rather than a box. Keep a half-stroke inset so
+             * the clamped edge is drawn inside the surface, not on its rim. */
+            double bx = MAP_X(&map, d->x) * fx;
+            double by = MAP_Y(&map, d->y) * fy;
+            double bw = MAP_W(&map, d->w) * fx;
+            double bh = MAP_H(&map, d->h) * fy;
+            double x0 = bx, y0 = by, x1 = bx + bw, y1 = by + bh;
+            double in = lw * 0.5;
+            if (x0 < in) x0 = in;
+            if (y0 < in) y0 = in;
+            if (x1 > overlay_width  - in) x1 = overlay_width  - in;
+            if (y1 > overlay_height - in) y1 = overlay_height - in;
+            if (x1 - x0 < lw || y1 - y0 < lw)
+                continue;            /* clipped to nothing worth drawing */
+
+            cairo_rectangle(ctx, x0, y0, x1 - x0, y1 - y0);
             cairo_stroke(ctx);
         }
         return;
@@ -164,8 +248,20 @@ static void render_cb(gpointer rendering_context, gint id,
         cairo_fill(ctx);
         cairo_set_operator(ctx, CAIRO_OPERATOR_OVER);
 
-        double fs = overlay_height / 30.0;
-        if (fs < 14) fs = 14;
+        /* Same thumbnail-stream problem as the boxes: a 14px floor on a 60px
+         * surface is a quarter of its height, which is the unreadable ghost
+         * text in the burn-in. Cleared above, so skipping leaves it empty. */
+        if (overlay_width < 320 || overlay_height < 180)
+            return;
+
+        /* This surface is the full 3840x2160 sensor, so overlay_height/30 was
+         * a 72px font -- letters taller than the machines, overlapping each
+         * other when two detections sit close together. It went unnoticed
+         * while the only thing rendering was the 112x60 thumbnail, where the
+         * 14px floor dominated instead. /110 gives ~20px at 2160, which is
+         * legible once scale_to_stream shrinks the surface to a real view. */
+        double fs = overlay_height / 60.0;
+        if (fs < 12) fs = 12;
         cairo_select_font_face(ctx, "sans-serif", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(ctx, fs);
@@ -178,6 +274,10 @@ static void render_cb(gpointer rendering_context, gint id,
                 double tx = MAP_X(&map, d->x) * fx;
                 double ty = MAP_Y(&map, d->y) * fy - fs * 0.35;
                 if (ty < fs) ty = fs;
+                /* Same edge case as the boxes: a detection at x<=0 put its
+                 * label off the left of the surface, so the text was clipped
+                 * or vanished. Keep it on screen. */
+                if (tx < fs * 0.25) tx = fs * 0.25;
                 /* shadow then text for legibility on any background */
                 cairo_set_source_rgba(ctx, 0, 0, 0, 0.85);
                 cairo_move_to(ctx, tx + 1.5, ty + 1.5);
@@ -261,7 +361,12 @@ int OVERLAY_Init(cJSON *settings) {
     data.y = 0.0;
     data.width = maxw;
     data.height = maxh;
-    data.scale_to_stream = FALSE;
+    /* HeavyX fix: with scale_to_stream FALSE the overlay is a fixed
+     * max-resolution canvas, and AXIS OS 12.11's overlayd rejects it with
+     * "Failed to add overlay, error code -3: No such stream" whenever no
+     * stream matches that exact size. Scaling to the stream makes the overlay
+     * attach to whatever resolution is actually running. */
+    data.scale_to_stream = TRUE;
 
     data.colorspace = AXOVERLAY_COLORSPACE_4BIT_PALETTE;
     boxes_id = axoverlay_create_overlay(&data, NULL, &err);

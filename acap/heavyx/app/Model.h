@@ -106,6 +106,32 @@ void Model_Reset(void);
 unsigned char* Model_GetFullFrameJPEG(unsigned* jpeg_size);
 
 /**
+ * @brief Ask for the full-resolution RGB buffer on the NEXT inference frame.
+ *
+ * Populating that buffer costs a full-frame memcpy plus an extra larod
+ * preprocessing job on every frame. SD training capture only needs it once
+ * every interval, so it requests a frame instead of paying that cost
+ * continuously; the request is cleared once the buffer has been produced.
+ * (Crop export still forces the buffer every frame, as it always did.)
+ */
+void Model_RequestFullFrame(void);
+
+/**
+ * @brief Copy the full-resolution RGB frame for use on another thread.
+ *
+ * Returns a malloc'd copy the caller owns, so the worker is not reading a
+ * larod output buffer that the next inference will overwrite. NULL when no
+ * frame is available (nothing requested it, or preprocessing failed).
+ */
+unsigned char* Model_CopyFullFrameRGB(int* width, int* height, unsigned* size);
+
+/**
+ * @brief Encode an RGB buffer to JPEG. Pure function — safe off the main thread.
+ */
+unsigned char* Model_EncodeRGBToJPEG(const unsigned char* rgb, int width, int height,
+                                     unsigned* jpeg_size);
+
+/**
  * @brief Return the 0-based class index for a label string.
  *
  * @param label  Label name to look up.

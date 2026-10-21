@@ -32,3 +32,10 @@ steering/config.yaml
 
 # harness/runtime state
 .claude/
+
+# Build output and model/capture data — too large for git, and captures are
+# site imagery rather than source.
+*.eap
+weights/
+captures/
+yolov8x-worldv2.pt

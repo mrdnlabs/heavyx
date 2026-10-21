@@ -7,6 +7,8 @@
 #include <glib-unix.h>
 #include <signal.h>
 #include <unistd.h>
+#include <malloc.h>        /* mallinfo2 - heap actually handed out by malloc */
+#include <sys/resource.h>  /* getrusage - peak RSS high-water mark */
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -651,6 +653,7 @@ static void HTTP_ENDPOINT_sd_clear(const ACAP_HTTP_Response response, const ACAP
     }
     sd_set_busy(1);
     sd_clear_directories();
+    sd_image_count_reset();   /* writer keeps the count incrementally now */
     ACAP_STATUS_SetNumber("sd_capture", "count", 0);
     sd_set_busy(0);
     cJSON* ok = cJSON_CreateObject();
@@ -717,8 +720,33 @@ void Main_MQTT_Status(int state) {
 
 static gboolean
 MAIN_STATUS_Timer() {
-	ACAP_STATUS_SetNumber("device", "cpu", ACAP_DEVICE_CPU_Average());	
+	ACAP_STATUS_SetNumber("device", "cpu", ACAP_DEVICE_CPU_Average());
 	ACAP_STATUS_SetNumber("device", "network", ACAP_DEVICE_Network_Average());
+
+	/* Publish our own resident memory. Added after a deploy on 2026-10-20 left
+	 * the camera out of memory with no way to tell whether this app's heap was
+	 * growing or something else was holding frames: there was no per-process
+	 * number to look at, only a device-wide symptom. A monotonically rising
+	 * rss over hours means we leak; flat means we do not. Cheap enough to
+	 * publish every status tick, and it answers the question directly. */
+	/* heapKB is the one that answers "are WE leaking": it is bytes currently
+	 * handed out by malloc and nothing else, so a steady climb over hours is
+	 * our own allocation, not page cache or video buffers. peakRssKB is a
+	 * high-water mark, useful as a sanity check but it never falls.
+	 * Both are plain library/syscalls -- /proc/self/statm was tried first and
+	 * silently returned nothing inside the ACAP sandbox. */
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+	struct mallinfo2 mi = mallinfo2();
+	ACAP_STATUS_SetNumber("device", "heapKB", (double)mi.uordblks / 1024.0);
+	ACAP_STATUS_SetNumber("device", "arenaKB", (double)mi.arena / 1024.0);
+#else
+	struct mallinfo mi = mallinfo();
+	ACAP_STATUS_SetNumber("device", "heapKB", (double)(unsigned)mi.uordblks / 1024.0);
+	ACAP_STATUS_SetNumber("device", "arenaKB", (double)(unsigned)mi.arena / 1024.0);
+#endif
+	struct rusage ru;
+	if (getrusage(RUSAGE_SELF, &ru) == 0)
+		ACAP_STATUS_SetNumber("device", "peakRssKB", (double)ru.ru_maxrss);
 	return TRUE;
 }
 
@@ -775,6 +803,10 @@ int main(void) {
 	ACAP_HTTP_Node("sd_download", HTTP_ENDPOINT_sd_download);
 	ACAP_HTTP_Node("sd_clear", HTTP_ENDPOINT_sd_clear);
 	Output_init();
+	/* Must come up before the first capture tick: without it, captures are
+	 * dropped rather than written (see Output_helpers.c). */
+	if (!sd_writer_start())
+		LOG_WARN("SD capture writer unavailable - training capture disabled\n");
 	OVERLAY_Init( settings );
 	PTZ_Init( settings );
 	MQTT_Init( Main_MQTT_Status, Main_MQTT_Subscription_Message  );
@@ -798,6 +830,7 @@ int main(void) {
 	LOG("Terminating and cleaning up %s\n",APP_PACKAGE);
 
 	Main_MQTT_Status(MQTT_DISCONNECTING); //Send graceful disconnect message
+	sd_writer_stop();   /* flush any capture still queued before teardown */
 	PTZ_Cleanup();
 	OVERLAY_Cleanup();
 	MQTT_Cleanup();

@@ -42,14 +42,24 @@ static inline MAP_Transform MAP_Make(int model_w, int model_h,
     t.pad_y = 0.0;
     t.sx = (double)t.video_w / t.model_w;
     t.sy = (double)t.video_h / t.model_h;
-    if (scale_mode_name && scale_mode_name[0] == 'l') {   /* letterbox */
-        double s = (double)t.model_w / t.video_w;         /* width-bound fit */
-        double content_h = t.video_h * s;                 /* in model px */
-        t.letterbox = 1;
-        t.pad_y = (t.model_h - content_h) / 2.0;
-        t.sx = 1.0 / s;
-        t.sy = 1.0 / s;
-    }
+    /* No letterbox branch, deliberately.
+     *
+     * Model.c feeds larod a preprocessing map built only from
+     *   image.input.size  = video_w x video_h
+     *   image.output.size = model_w x model_h
+     * with no crop or pad parameters, so larod does a plain anisotropic
+     * resize no matter what scaleMode says. preprocess.c does implement a
+     * real letterbox, but nothing wires it into this path.
+     *
+     * Treating letterbox as a padded fit here subtracted ~140 model px of
+     * padding that preprocessing never added, lifting every box ~194 px up a
+     * 2160-tall frame. Measured on the camera: with the padding correction a
+     * box landed at y=643, without it at y=834, and the machine was at ~837.
+     * Boxes drew in the sky and treeline, flickering with each detection.
+     *
+     * If true letterboxing is wired into ppMap later, this has to gain the
+     * padding back -- along with the JS mirror in html/index.html. */
+    (void)scale_mode_name;
     return t;
 }
 

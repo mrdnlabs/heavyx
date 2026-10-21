@@ -17,8 +17,10 @@
  * priority comes from the live settings array ptz.priority; VAPIX goes
  * through ACAP_VAPIX_Get; stats go to the burned-in overlay footer.
  */
+#include <errno.h>
 #include <glib.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +36,9 @@
 
 #define MAX_DETS        32
 #define EMA_ALPHA_DEFAULT 0.35   /* overridable via settings ptz.emaAlpha */
-#define EDGE_RZOOM      "-2500"
+/* The old fixed edge/loss zoom-out. Replaced in 1.0.3 by the
+ * configurable, rate-limited steps (edgeZoomStep / lossZoomoutStep):
+ * -2500 bottomed the lens out in one shot. */
 #define ZOOM_HI         1.15
 #define ZOOM_LO         0.55
 #define ZOOM_STEP_MAX   1.6
@@ -62,7 +66,19 @@ static cJSON *g_settings = NULL;  /* main.c's settings object (not owned) */
 
 static char sticky[64] = "";
 static time_t sticky_since = 0, last_seen = 0;
-static int zoomed_out = 0, tracking_state = 0;
+static int tracking_state = 0;
+/* Gradual loss widening: how many steps we have taken and when the last one
+ * went out, so each step gets a full lossZoomoutSeconds to recover first. */
+static int    zoomout_steps = 0;
+static time_t last_zoomout_at = 0;
+static time_t last_edge_zoom_at = 0;
+static time_t last_zoom_at = 0;
+static char   last_cmd_str[64] = "none";
+/* Serialised copy of the priority list as last published to status, so the
+ * tick can skip republishing (and allocating) when nothing has changed. */
+static char   prio_published[512] = "";
+/* One park move per loss, cleared the moment a target is reacquired. */
+static int    park_done = 0;
 static double ema_cx, ema_cy, ema_w, ema_h;
 static int ema_init = 0;
 static long tick_count = 0;
@@ -101,31 +117,242 @@ static int priority_rank(const char *label) {
     return -1;
 }
 
-static void vapix_ptz(const char *params) {
-    char url[256];
-    snprintf(url, sizeof(url), "com/ptz.cgi?%s&camera=1", params);
-    char *r = ACAP_VAPIX_Get(url);
+/* ------------------------------------------------- async VAPIX sender
+ * Steering used to issue its VAPIX call inline, which meant a blocking HTTP
+ * round trip on the GLib main thread on every tick. That was tolerable at
+ * 1 Hz and is not at the higher tick rates this version runs, so commands go
+ * to this thread instead.
+ *
+ * The mailbox holds exactly one command and the newest overwrites whatever
+ * is waiting: if a tick is still in flight, the right thing to send next is
+ * the latest aim point, never a backlog of stale ones. ACAP_VAPIX_Get is
+ * called only from here (the PTZ support probe runs before this starts), so
+ * it still only ever runs on one thread. */
+static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  cmd_cond = PTHREAD_COND_INITIALIZER;
+static char            cmd_pending[256];
+static int             cmd_has = 0;
+static pthread_t       cmd_thread;
+static volatile int    cmd_run = 0;
+
+/* Where the head is actually pointing, refreshed by the sender thread.
+ * The work zone is defined in absolute degrees, so steering has to know the
+ * real position -- but querying it is an HTTP round trip, which must not
+ * happen on the main loop. The sender thread is already here and idle between
+ * commands, so it polls on its timed wait and caches the result. */
+static pthread_mutex_t pos_lock = PTHREAD_MUTEX_INITIALIZER;
+static double  pos_pan = 0, pos_tilt = 0, pos_zoom = 0;
+static int     pos_valid = 0;
+static gint64  pos_ts = 0;
+
+static void ptz_poll_position(void) {
+    char *r = ACAP_VAPIX_Get("com/ptz.cgi?query=position&camera=1");
+    if (!r) return;
+    double p = 0, t = 0, z = 0;
+    int got = 0;
+    for (char *line = r; line && *line; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if      (sscanf(line, "pan=%lf",  &p) == 1) got |= 1;
+        else if (sscanf(line, "tilt=%lf", &t) == 1) got |= 2;
+        else if (sscanf(line, "zoom=%lf", &z) == 1) got |= 4;
+        line = nl ? nl + 1 : NULL;
+    }
+    if ((got & 3) == 3) {            /* pan and tilt are the ones we steer on */
+        pthread_mutex_lock(&pos_lock);
+        pos_pan = p; pos_tilt = t; pos_zoom = z;
+        pos_valid = 1;
+        pos_ts = g_get_monotonic_time();
+        pthread_mutex_unlock(&pos_lock);
+    }
     free(r);
+}
+
+static void *ptz_sender_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        char local[256];
+        int have_cmd = 0;
+        pthread_mutex_lock(&cmd_lock);
+        while (cmd_run && !cmd_has) {
+            /* Timed, so an idle sender still refreshes the position cache
+             * roughly once a second instead of sleeping until a command. */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            if (pthread_cond_timedwait(&cmd_cond, &cmd_lock, &ts) == ETIMEDOUT)
+                break;
+        }
+        if (!cmd_run && !cmd_has) {
+            pthread_mutex_unlock(&cmd_lock);
+            break;
+        }
+        if (cmd_has) {
+            snprintf(local, sizeof(local), "%s", cmd_pending);
+            cmd_has = 0;
+            have_cmd = 1;
+        }
+        pthread_mutex_unlock(&cmd_lock);
+
+        if (have_cmd) {
+            char url[320];
+            snprintf(url, sizeof(url), "com/ptz.cgi?%s&camera=1", local);
+            char *r = ACAP_VAPIX_Get(url);
+            free(r);
+        }
+        /* After a move, and on every idle timeout, refresh where we are. */
+        ptz_poll_position();
+    }
+    return NULL;
+}
+
+static void ptz_sender_start(void) {
+    if (cmd_run) return;
+    cmd_run = 1;
+    if (pthread_create(&cmd_thread, NULL, ptz_sender_main, NULL) != 0) {
+        cmd_run = 0;
+        syslog(LOG_ERR, "ptz: failed to start command thread - steering disabled");
+    }
+}
+
+static void ptz_sender_stop(void) {
+    if (!cmd_run) return;
+    pthread_mutex_lock(&cmd_lock);
+    cmd_run = 0;
+    pthread_cond_broadcast(&cmd_cond);
+    pthread_mutex_unlock(&cmd_lock);
+    pthread_join(cmd_thread, NULL);
+}
+
+/* Speed for a correction, given how far off centre the target is.
+ *
+ * One speed cannot serve both jobs. Slow enough to look smooth while nudging
+ * a centred machine is far too slow to haul the lens back after a target
+ * reappears across the frame -- at speed 30 (~2 deg/s) a 20 degree slew takes
+ * ten seconds. So speed scales with the error: gentle in the middle where
+ * most of the work happens, quick out at the edges where the alternative is
+ * losing the target.
+ *
+ * The zone speeds are percentages of moveSpeed, not absolute values, so the
+ * single slider still raises or lowers the whole response together and the
+ * percentages only change its shape.
+ *
+ * err is hypot(ex, ey) in normalised frame units, so 0.5 is a corner. */
+static int speed_for_error(double err) {
+    int base = (int)cfg_num("moveSpeed", 30);
+    if (base < 1)   base = 1;
+    if (base > 100) base = 100;
+
+    double near_edge = cfg_num("zoneNearEdge", 0.10);
+    double mid_edge  = cfg_num("zoneMidEdge",  0.25);
+    double pct;
+    if (err < near_edge)      pct = cfg_num("zoneNearPct", 35);
+    else if (err < mid_edge)  pct = cfg_num("zoneMidPct",  65);
+    else                      pct = cfg_num("zoneFarPct", 100);
+
+    int spd = (int)(base * pct / 100.0 + 0.5);
+    if (spd < 1)   spd = 1;
+    if (spd > 100) spd = 100;
+    return spd;
+}
+
+static void vapix_ptz_spd(const char *params, int spd) {
+    if (!cmd_run) return;
+    if (spd < 1)   spd = 1;
+    if (spd > 100) spd = 100;
+    /* Appended on the main thread, where reading the settings cJSON is safe.
+     * The camera defaults to speed=0 (unset) = full rate: measured ~6.9 deg/s,
+     * against ~0.56 deg/s at speed=10. */
+    pthread_mutex_lock(&cmd_lock);
+    snprintf(cmd_pending, sizeof(cmd_pending), "%s&speed=%d", params, spd);
+    cmd_has = 1;
+    pthread_cond_signal(&cmd_cond);
+    pthread_mutex_unlock(&cmd_lock);
+}
+
+/* Default speed, for commands with no meaningful error (zoom, park, widen). */
+static void vapix_ptz(const char *params) {
+    vapix_ptz_spd(params, (int)cfg_num("moveSpeed", 30));
+}
+
+/* Keeps the log handle open across ticks. The old version did a stat, an
+ * fopen and an fclose on every tick, which is three syscalls per tick wasted
+ * on the main thread -- affordable at 1 Hz, not at the rate this version
+ * ticks. The size check now runs occasionally rather than every time. */
+static FILE *log_fp = NULL;
+static int   log_since_check = 0;
+
+/* ------------------------------------------------------- work zone (AOI)
+ * The zone is an arc of pan plus a range of tilt, in the camera's own
+ * absolute degrees -- not a box on the image. A box drawn on the video is in
+ * pixels, and pixels point somewhere else the moment the head turns, so it
+ * cannot express "only watch this part of the site".
+ *
+ * Pan is circular and this site sits near the +/-180 seam (observed around
+ * -175), so every pan comparison goes through wrap-safe helpers. Tilt is a
+ * plain bounded range and needs none of that. */
+static cJSON *zone_cfg(void) {
+    cJSON *s = ACAP_Get_Config("settings");
+    return s ? cJSON_GetObjectItem(s, "ptz_zone") : NULL;
+}
+
+static double zcfg_num(const char *name, double fallback) {
+    cJSON *z = zone_cfg();
+    cJSON *i = z ? cJSON_GetObjectItem(z, name) : NULL;
+    return i ? i->valuedouble : fallback;
+}
+
+static int zone_enabled(void) {
+    cJSON *z = zone_cfg();
+    return z && cJSON_IsTrue(cJSON_GetObjectItem(z, "enabled"));
+}
+
+static double ang_wrap360(double a) {
+    a = fmod(a, 360.0);
+    if (a < 0) a += 360.0;
+    return a;
+}
+
+/* Degrees travelled going clockwise (increasing pan) from a to b. */
+static double ang_cw(double a, double b) { return ang_wrap360(b - a); }
+
+/* Is pan x inside the arc that runs clockwise from lo to hi? */
+static int pan_in_zone(double x, double lo, double hi) {
+    if (hi - lo >= 359.9)          /* configured full circle: no restriction */
+        return 1;
+    return ang_cw(lo, x) <= ang_cw(lo, hi);
 }
 
 static void log_tick(const char *fmt, ...) {
     int max_kb = (int)cfg_num("logMaxKB", 1024);
     if (max_kb <= 0) return;
+
     char path[512], old[512];
     snprintf(path, sizeof(path), "%s%s", ACAP_FILE_AppPath(), LOG_PATH);
     snprintf(old, sizeof(old), "%s%s", ACAP_FILE_AppPath(), LOG_PATH_OLD);
-    struct stat st;
-    if (stat(path, &st) == 0 && st.st_size > (off_t)max_kb * 1024)
-        rename(path, old);
-    FILE *f = fopen(path, "a");
-    if (!f) return;
-    fprintf(f, "{\"t\":%ld,", (long)time(NULL));
+
+    if (log_fp && ++log_since_check >= 200) {
+        log_since_check = 0;
+        long sz = ftell(log_fp);
+        if (sz > (long)max_kb * 1024) {
+            fclose(log_fp);
+            log_fp = NULL;
+            rename(path, old);
+        }
+    }
+    if (!log_fp) {
+        log_fp = fopen(path, "a");
+        if (!log_fp) return;
+    }
+
+    fprintf(log_fp, "{\"t\":%ld,", (long)time(NULL));
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    vfprintf(log_fp, fmt, ap);
     va_end(ap);
-    fputs("}\n", f);
-    fclose(f);
+    fputs("}\n", log_fp);
+    /* Flushed, not closed: the tracking endpoint reads this file live. */
+    fflush(log_fp);
 }
 
 /* GET /local/heavyx/tracking[?old=1] — stream the JSONL tick log.
@@ -148,7 +375,18 @@ static void HTTP_ENDPOINT_tracking(ACAP_HTTP_Response response,
     }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    /* HeavyX fix: ACAP_HTTP_Respond_String fails outright on a ~1MB body
+     * ("Response failed" in syslog, empty 200 to the client). The log is
+     * append-only and the recent ticks are what matter, so serve the tail. */
+    const long TAIL_MAX = 192 * 1024;
+    long off = (sz > TAIL_MAX) ? (sz - TAIL_MAX) : 0;
+    fseek(f, off, SEEK_SET);
+    if (off > 0) {
+        int ch;   /* resync to the next line start so we never emit a partial record */
+        while ((ch = fgetc(f)) != EOF && ch != '\n') { }
+        off = ftell(f);
+    }
+    sz -= off;
     if (sz <= 0) { fclose(f); ACAP_HTTP_Respond_Text(response, ""); return; }
     char *buf = malloc((size_t)sz + 1);
     if (!buf) { fclose(f); ACAP_HTTP_Respond_Error(response, 500, "oom"); return; }
@@ -177,13 +415,51 @@ static gboolean ptz_tick(gpointer data) {
     tick_count++;
     ACAP_STATUS_SetNumber("ptz", "ticks", tick_count);
 
-    /* keep the published priority list in sync with live settings (the UI
-     * edits it at runtime; a stale init-time snapshot misleads monitoring) */
+    /* Publish where the head is pointing. The UI's "set this edge" buttons
+     * read these, so the installer aims the camera and captures the bearing
+     * instead of working out degrees by hand. */
+    {
+        pthread_mutex_lock(&pos_lock);
+        int pv = pos_valid; double cp = pos_pan, ct = pos_tilt, cz = pos_zoom;
+        pthread_mutex_unlock(&pos_lock);
+        if (pv) {
+            ACAP_STATUS_SetNumber("ptz", "pan", cp);
+            ACAP_STATUS_SetNumber("ptz", "tilt", ct);
+            ACAP_STATUS_SetNumber("ptz", "zoom", cz);
+            ACAP_STATUS_SetBool("ptz", "inZone",
+                zone_enabled()
+                    ? (pan_in_zone(cp, zcfg_num("panMin", -180), zcfg_num("panMax", 180)) &&
+                       ct >= zcfg_num("tiltMin", -90) && ct <= zcfg_num("tiltMax", 20))
+                    : 1);
+        }
+    }
+
+    /* Keep the published priority list in sync with live settings (the UI
+     * edits it at runtime; a stale init-time snapshot misleads monitoring),
+     * but only republish when it actually changes.
+     *
+     * This was a leak of ~1.5 KB per tick. ACAP_STATUS_SetObject duplicates
+     * whatever it is handed and never takes ownership, so the duplicate built
+     * here was dropped on the floor every single tick. At the original 1 Hz it
+     * was slow enough to go unnoticed; raising the tick rate scaled it to
+     * ~18 MB/hour -- measured over a 2.5 h watch, heap 3 MB -> 49 MB, dead
+     * linear. The list only changes when someone edits it, so comparing is
+     * far cheaper than republishing, and the common path allocates nothing
+     * that is not freed. */
     cJSON *pcfg = ptz_cfg();
     cJSON *prio_now = pcfg ? cJSON_GetObjectItem(pcfg, "priority") : NULL;
-    ACAP_STATUS_SetObject("ptz", "priority",
-                          prio_now ? cJSON_Duplicate(prio_now, 1)
-                                   : cJSON_CreateArray());
+    {
+        char *prio_str = prio_now ? cJSON_PrintUnformatted(prio_now) : NULL;
+        const char *cmp = prio_str ? prio_str : "[]";
+        if (strcmp(cmp, prio_published) != 0) {
+            snprintf(prio_published, sizeof(prio_published), "%s", cmp);
+            cJSON *pub = prio_now ? cJSON_Duplicate(prio_now, 1)
+                                  : cJSON_CreateArray();
+            ACAP_STATUS_SetObject("ptz", "priority", pub);
+            cJSON_Delete(pub);   /* SetObject stored its own copy */
+        }
+        free(prio_str);
+    }
 
     if (!ptz_supported || !cfg_bool("enabled", 0)) {
         set_tracking(0, NULL);
@@ -198,39 +474,100 @@ static gboolean ptz_tick(gpointer data) {
     time_t now = time(NULL);
     double sticky_s = cfg_num("stickySeconds", 5);
 
-    /* selection: sticky pass, then priority rank, tie-break largest area */
+    /* Selection: best by priority rank (tie-break on area), with the sticky
+     * target preferred only while nothing better-ranked is in view.
+     *
+     * The previous version let the sticky pass win outright, which inverted
+     * priority whenever the current target blinked: one frame without the
+     * excavator handed the lock to a rank-4 "truck", and the excavator then
+     * had to wait out stickySeconds to get it back. The camera visibly
+     * alternated between the two every few seconds, and because every switch
+     * resets the EMA it threw away the smoothing each time. Holding the
+     * sticky only against equal-or-worse ranks keeps its real job -- damping
+     * churn between comparable targets -- without letting it override
+     * priority. */
     det_t *best = NULL;
     int best_rank = 9999;
     int keep_sticky = sticky[0] && (now - sticky_since) < sticky_s;
-    for (int pass = 0; pass < 2 && !best; pass++) {
-        for (int i = 0; i < n; i++) {
-            if (latest[i].conf < min_conf) continue;
-            int r = priority_rank(latest[i].label);
-            if (r < 0) continue;
-            if (pass == 0 && keep_sticky &&
-                strcmp(latest[i].label, sticky) != 0) continue;
-            double area = latest[i].w * latest[i].h;
-            if (!best || r < best_rank ||
-                (r == best_rank && area > best->w * best->h)) {
-                best = &latest[i];
-                best_rank = r;
-            }
+    det_t *stick_det = NULL;
+    int stick_rank = 9999;
+
+    for (int i = 0; i < n; i++) {
+        if (latest[i].conf < min_conf) continue;
+        int r = priority_rank(latest[i].label);
+        if (r < 0) continue;
+        double area = latest[i].w * latest[i].h;
+        if (!best || r < best_rank ||
+            (r == best_rank && area > best->w * best->h)) {
+            best = &latest[i];
+            best_rank = r;
         }
-        if (pass == 0 && !keep_sticky) break;
+        if (keep_sticky && strcmp(latest[i].label, sticky) == 0 &&
+            (!stick_det || area > stick_det->w * stick_det->h)) {
+            stick_det = &latest[i];
+            stick_rank = r;
+        }
+    }
+    if (stick_det && stick_rank <= best_rank) {
+        best = stick_det;
+        best_rank = stick_rank;
     }
 
     if (!best) {
-        double loss_s = cfg_num("lossZoomoutSeconds", 6);
-        if (last_seen && !zoomed_out && now - last_seen > loss_s) {
-            syslog(LOG_INFO, "ptz: target lost %lds — zooming out",
-                   (long)(now - last_seen));
-            vapix_ptz("rzoom=" EDGE_RZOOM);
-            zoomed_out = 1;
-            log_tick("\"event\":\"lost_zoomout\",\"dets\":%d", n);
+        /* Widen gradually instead of slamming to full wide. The old code sent
+         * a single fixed rzoom=-2500, which bottomed the lens out: the target
+         * then filled ~16% of frame, got harder to detect, and the next
+         * dropout lasted longer than the one before -- the view pumped in and
+         * out because the response to losing the target was making it worse.
+         * Several small steps also give detection a chance to recover after
+         * the first one, so most losses never widen far at all. */
+        double loss_s  = cfg_num("lossZoomoutSeconds", 25);
+        int    step    = (int)cfg_num("lossZoomoutStep", -700);
+        int    max_st  = (int)cfg_num("lossZoomoutMaxSteps", 4);
+        if (last_seen && now - last_seen > loss_s &&
+            now - last_zoomout_at >= loss_s && zoomout_steps < max_st) {
+            char p[64];
+            snprintf(p, sizeof(p), "rzoom=%d", step);
+            vapix_ptz(p);
+            zoomout_steps++;
+            last_zoomout_at = now;
+            syslog(LOG_INFO, "ptz: target lost %lds — widening (step %d/%d)",
+                   (long)(now - last_seen), zoomout_steps, max_st);
+            log_tick("\"event\":\"lost_zoomout\",\"dets\":%d,\"step\":%d", n, zoomout_steps);
+            snprintf(last_cmd_str, sizeof(last_cmd_str), "rzoom %d (lost)", step);
         } else {
             log_tick("\"event\":\"no_target\",\"dets\":%d", n);
+            snprintf(last_cmd_str, sizeof(last_cmd_str), "none (no target)");
         }
+
+        /* Park. Once a loss has gone on long enough, widening further is
+         * pointless -- it just leaves the head pointing wherever the target
+         * was last seen, at full wide. With a work zone configured there is a
+         * known good place to wait instead, so go there once and sit still.
+         * park_done keeps it to a single move per loss, not one per tick. */
+        if (zone_enabled() && cJSON_IsTrue(cJSON_GetObjectItem(zone_cfg(), "parkEnabled"))) {
+            double park_after = zcfg_num("returnSeconds", 120);
+            if (!park_done && last_seen && now - last_seen > park_after) {
+                char p[160];
+                snprintf(p, sizeof(p), "pan=%.2f&tilt=%.2f&zoom=%d",
+                         zcfg_num("homePan", 0), zcfg_num("homeTilt", -10),
+                         (int)zcfg_num("homeZoom", 1));
+                vapix_ptz(p);
+                park_done = 1;
+                syslog(LOG_INFO, "ptz: no target for %lds — parking at home",
+                       (long)(now - last_seen));
+                log_tick("\"event\":\"park\",\"dets\":%d", n);
+                snprintf(last_cmd_str, sizeof(last_cmd_str), "park at home");
+            }
+        }
+        /* Publish on this path too. It used to return without touching these,
+         * so conf/sizePercent sat frozen at their last good values and the
+         * status read "tracking, 92%" through an outage -- which is exactly
+         * what made this bug so hard to see from the outside. */
         set_tracking(0, NULL);
+        ACAP_STATUS_SetString("ptz", "lastCmd", last_cmd_str);
+        ACAP_STATUS_SetNumber("ptz", "conf", 0);
+        ACAP_STATUS_SetNumber("ptz", "sizePercent", 0);
         OVERLAY_SetStats("HeavyX: searching");
         ema_init = 0;
         return G_SOURCE_CONTINUE;
@@ -243,7 +580,8 @@ static gboolean ptz_tick(gpointer data) {
         syslog(LOG_INFO, "ptz: tracking %s (%d%%)", best->label, best->conf);
     }
     last_seen = now;
-    zoomed_out = 0;
+    zoomout_steps = 0;   /* reacquired: the widening ladder starts over */
+    park_done = 0;
     set_tracking(1, best->label);
 
     /* map RAW model-space box to video space */
@@ -288,31 +626,89 @@ static gboolean ptz_tick(gpointer data) {
                bx + bw >= vw - edge_px || by + bh >= vh - edge_px;
 
     double ex = ema_cx - 0.5, ey = ema_cy - 0.5;
+    /* Kept before the soft wall can zero an axis, so speed banding still sees
+     * the true distance from centre. */
+    double ex_raw = ex, ey_raw = ey;
     double maxdim = ema_w > ema_h ? ema_w : ema_h;
     char cmd[64] = "none";
+    int walled = 0;
+
+    /* Soft wall. Verified on the camera: a target right of centre (ex > 0)
+     * drives pan UP, and a target below centre (ey > 0) drives tilt DOWN.
+     * At a boundary we zero only the offending axis and let the other keep
+     * working, so the head slides along the edge instead of stopping dead.
+     *
+     * Deliberately a wall and not a snap-back: yanking the camera to the
+     * nearest in-zone point would fight the target every tick and pump the
+     * view exactly the way the old fixed zoom-out did. Here it simply stops,
+     * the target walks out of frame, and the normal loss path takes over. */
+    if (zone_enabled()) {
+        pthread_mutex_lock(&pos_lock);
+        int    pv = pos_valid;
+        double cp = pos_pan, ct = pos_tilt;
+        pthread_mutex_unlock(&pos_lock);
+        if (pv) {
+            double pmin = zcfg_num("panMin", -180), pmax = zcfg_num("panMax", 180);
+            double tmin = zcfg_num("tiltMin", -90), tmax = zcfg_num("tiltMax", 20);
+            double marg = zcfg_num("edgeMargin", 2);
+            if (!(pmax - pmin >= 359.9)) {
+                if (ex > 0 && ang_cw(cp, pmax) <= marg) { ex = 0; walled = 1; }
+                if (ex < 0 && ang_cw(pmin, cp) <= marg) { ex = 0; walled = 1; }
+            }
+            if (ey > 0 && ct - tmin <= marg) { ey = 0; walled = 1; }
+            if (ey < 0 && tmax - ct <= marg) { ey = 0; walled = 1; }
+        }
+    }
 
     if (edge) {
-        vapix_ptz("rzoom=" EDGE_RZOOM);
-        snprintf(cmd, sizeof(cmd), "rzoom %s (edge)", EDGE_RZOOM);
+        /* Rate-limited: the box can sit against an edge for many ticks, and
+         * at the tick rates this version runs that would fire a burst of
+         * zoom-outs for what is one event. One step, then wait and look. */
+        int    estep     = (int)cfg_num("edgeZoomStep", -500);
+        double edge_wait = cfg_num("edgeZoomSeconds", 2);
+        if (now - last_edge_zoom_at >= edge_wait) {
+            char p[64];
+            snprintf(p, sizeof(p), "rzoom=%d", estep);
+            vapix_ptz(p);
+            last_edge_zoom_at = now;
+            snprintf(cmd, sizeof(cmd), "rzoom %d (edge)", estep);
+        } else {
+            snprintf(cmd, sizeof(cmd), "edge (waiting)");
+        }
     } else if (hypot(ex, ey) > deadband) {
         int px = (int)((0.5 + approach * ex) * vw);
         int py = (int)((0.5 + approach * ey) * vh);
         char params[128];
         snprintf(params, sizeof(params),
                  "center=%d,%d&imagewidth=%d&imageheight=%d", px, py, vw, vh);
-        vapix_ptz(params);
-        snprintf(cmd, sizeof(cmd), "center %d,%d", px, py);
+        /* Speed from how far off centre we are, not a fixed rate -- see
+         * speed_for_error. The error used here is the pre-wall one, so a
+         * target pulling against a zone edge does not quietly drop to the
+         * slowest band just because its pan component was zeroed. */
+        int spd = speed_for_error(hypot(ex_raw, ey_raw));
+        vapix_ptz_spd(params, spd);
+        snprintf(cmd, sizeof(cmd), "center %d,%d @%d%s", px, py, spd,
+                 walled ? " (zone edge)" : "");
     } else if (maxdim > margin * ZOOM_HI || maxdim < margin * ZOOM_LO) {
-        double factor = sqrt(margin / (maxdim > 0.001 ? maxdim : 0.001));
-        if (factor > ZOOM_STEP_MAX) factor = ZOOM_STEP_MAX;
-        if (factor < ZOOM_STEP_MIN) factor = ZOOM_STEP_MIN;
-        char params[128];
-        snprintf(params, sizeof(params),
-                 "areazoom=%d,%d,%d&imagewidth=%d&imageheight=%d",
-                 (int)(ema_cx * vw), (int)(ema_cy * vh),
-                 (int)(factor * 100), vw, vh);
-        vapix_ptz(params);
-        snprintf(cmd, sizeof(cmd), "areazoom %.2f", factor);
+        /* Centering wants to run every tick; zoom does not. A zoom takes
+         * real time on the lens, so issuing one per tick at the current rate
+         * would stack commands and read as lurching. Pan often, zoom rarely. */
+        double zoom_wait = cfg_num("zoomSeconds", 1.5);
+        if (now - last_zoom_at >= zoom_wait) {
+            double factor = sqrt(margin / (maxdim > 0.001 ? maxdim : 0.001));
+            if (factor > ZOOM_STEP_MAX) factor = ZOOM_STEP_MAX;
+            if (factor < ZOOM_STEP_MIN) factor = ZOOM_STEP_MIN;
+            char params[128];
+            snprintf(params, sizeof(params),
+                     "areazoom=%d,%d,%d&imagewidth=%d&imageheight=%d",
+                     (int)(ema_cx * vw), (int)(ema_cy * vh),
+                     (int)(factor * 100), vw, vh);
+            vapix_ptz(params);
+            last_zoom_at = now;
+            snprintf(cmd, sizeof(cmd), "areazoom %.2f", factor);
+        } else {
+            snprintf(cmd, sizeof(cmd), "zoom (waiting)");
+        }
     }
 
     char stats[192];
@@ -400,13 +796,25 @@ int PTZ_Init(cJSON *settings) {
     /* expose the effective priority list */
     cJSON *p = ptz_cfg();
     cJSON *prio = p ? cJSON_GetObjectItem(p, "priority") : NULL;
-    ACAP_STATUS_SetObject("ptz", "priority",
-                          prio ? cJSON_Duplicate(prio, 1) : cJSON_CreateArray());
+    cJSON *prio_pub = prio ? cJSON_Duplicate(prio, 1) : cJSON_CreateArray();
+    ACAP_STATUS_SetObject("ptz", "priority", prio_pub);
+    cJSON_Delete(prio_pub);   /* SetObject does not take ownership */
 
     ACAP_EVENTS_Add_Event("tracking", "HeavyX: Tracking", 1);
     ACAP_HTTP_Node("tracking", HTTP_ENDPOINT_tracking);
 
-    tick_source = g_timeout_add_seconds(1, ptz_tick, NULL);
+    /* Inference runs at ~15 fps while steering used to correct once a second,
+     * so 14 of every 15 position updates were thrown away and each correction
+     * had to cover a second's worth of drift in one move -- which is what made
+     * the motion look like a lurch and a wait. Ticking faster means each move
+     * is a smaller fraction of a smaller error. Safe to do only because the
+     * VAPIX call no longer blocks this thread; zoom stays rate-limited above,
+     * since it is panning that benefits from the higher rate. */
+    double hz = cfg_num("tickHz", 5);
+    if (hz < 1)  hz = 1;
+    if (hz > 10) hz = 10;      /* beyond this we outrun the lens, not the math */
+    ptz_sender_start();
+    tick_source = g_timeout_add((guint)(1000.0 / hz), ptz_tick, NULL);
     syslog(LOG_INFO, "ptz init: supported=%d enabled=%d",
            ptz_supported, cfg_bool("enabled", 0));
     return 0;
@@ -417,5 +825,7 @@ void PTZ_Cleanup(void) {
         g_source_remove(tick_source);
         tick_source = 0;
     }
+    ptz_sender_stop();   /* after the tick is gone, so nothing re-queues */
+    if (log_fp) { fclose(log_fp); log_fp = NULL; }
     if (tracking_state) ACAP_EVENTS_Fire_State("tracking", 0);
 }

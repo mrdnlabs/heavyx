@@ -70,6 +70,10 @@ static size_t yuyvBufferSize = 0;
 static size_t outputBufferSize = 0;
 //For cropping
 static unsigned char* original_rgb_buffer = NULL;
+/* Set from Output's capture tick (main thread), cleared by the inference loop
+ * once the HD buffer has been produced. Both run on the GLib main thread, so
+ * no lock is needed; volatile only guards against the compiler caching it. */
+static volatile int fullframe_requested = 0;
 larodMap* ppMapHD               = NULL;
 larodModel* ppModelHD           = NULL;
 larodTensor** ppInputTensorsHD  = NULL;
@@ -167,7 +171,17 @@ Model_Inference(VdoBuffer* image) {
     cJSON* cropping = cJSON_GetObjectItem(settings, "cropping");
     int cropping_active = cropping && cJSON_IsTrue(cJSON_GetObjectItem(cropping, "active"));
     int sdcard_active   = cropping && cJSON_IsTrue(cJSON_GetObjectItem(cropping, "sdcard"));
-	if( cropping_active || sdcard_active ) {
+    /* HeavyX fix: SD training capture needs this same full-frame buffer, but
+     * upstream only populated it for the cropping feature -- so enabling
+     * sd_capture alone silently logged "HD frame buffer unavailable" forever. */
+    cJSON* sd_cap = cJSON_GetObjectItem(settings, "sd_capture");
+    int sd_capture_on = sd_cap && cJSON_IsTrue(cJSON_GetObjectItem(sd_cap, "enabled"));
+	/* HeavyX 1.0.3: the HD path below is a full-frame memcpy plus a second
+	 * larod job, and running it on EVERY frame cost ~7ms of every inference
+	 * for a capture taken once per interval. Capture now asks for a frame
+	 * (Model_RequestFullFrame) and we only pay the cost on that frame. */
+	int sd_wants_frame = sd_capture_on && fullframe_requested;
+	if( cropping_active || sdcard_active || sd_wants_frame ) {
 		memcpy(ppInputAddrHD, nv12Data, yuyvBufferSize);    // For HD preprocessing (original res)
 
 		// Run HD preprocessing job
@@ -180,6 +194,7 @@ Model_Inference(VdoBuffer* image) {
 			return 0;
 		}
 		original_rgb_buffer = (unsigned char*)ppOutputAddrHD;
+		fullframe_requested = 0;   /* request satisfied */
 	} else {
 		original_rgb_buffer = 0;
 	}
@@ -478,6 +493,66 @@ unsigned char* Model_GetFullFrameJPEG(unsigned* jpeg_size) {
         return NULL;
     }
 
+    if (jpeg_size) *jpeg_size = (unsigned)jpeglen;
+    return jpeg_buf;
+}
+
+void Model_RequestFullFrame(void) {
+    fullframe_requested = 1;
+}
+
+unsigned char* Model_CopyFullFrameRGB(int* width, int* height, unsigned* size) {
+    if (width)  *width  = 0;
+    if (height) *height = 0;
+    if (size)   *size   = 0;
+    if (!original_rgb_buffer)
+        return NULL;
+
+    /* original_rgb_buffer points straight at the larod HD output, which the
+     * next inference overwrites -- a worker thread must get its own copy. */
+    size_t bytes = (size_t)videoWidth * (size_t)videoHeight * 3;
+    unsigned char* copy = malloc(bytes);
+    if (!copy) {
+        LOG_WARN("%s: out of memory copying %zu bytes\n", __func__, bytes);
+        return NULL;
+    }
+    memcpy(copy, original_rgb_buffer, bytes);
+    if (width)  *width  = videoWidth;
+    if (height) *height = videoHeight;
+    if (size)   *size   = (unsigned)bytes;
+    return copy;
+}
+
+unsigned char* Model_EncodeRGBToJPEG(const unsigned char* rgb, int width, int height,
+                                     unsigned* jpeg_size) {
+    if (jpeg_size) *jpeg_size = 0;
+    if (!rgb || width <= 0 || height <= 0)
+        return NULL;
+
+    unsigned char* jpeg_buf = NULL;
+    unsigned long jpeglen = 0;
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+    cinfo.image_width      = width;
+    cinfo.image_height     = height;
+    cinfo.input_components = 3;
+    cinfo.in_color_space   = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, 85, TRUE);
+
+    buffer_to_jpeg((unsigned char*)rgb, &cinfo, &jpeglen, &jpeg_buf);
+    /* buffer_to_jpeg points cinfo.err at a jpeg_error_mgr on ITS stack frame,
+     * which is dead the moment it returns -- so jpeg_destroy_compress would
+     * dereference a dangling pointer. Upstream gets away with it; on this
+     * worker thread it is a real corruption risk, so re-point err at ours,
+     * which outlives the destroy below. */
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_destroy_compress(&cinfo);
+
+    if (!jpeg_buf || jpeglen == 0)
+        return NULL;
     if (jpeg_size) *jpeg_size = (unsigned)jpeglen;
     return jpeg_buf;
 }

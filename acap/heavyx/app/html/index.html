@@ -16,6 +16,8 @@ font-family:'Archivo',system-ui,sans-serif;overflow:hidden}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 button{cursor:pointer;font-family:inherit}
 input[type=range]{accent-color:var(--accent);width:100%;margin:0}
+.zbtn{font:600 10px 'Archivo',sans-serif;letter-spacing:.04em;color:#c9c4b8;background:var(--line2);border:1px solid var(--line2);border-radius:3px;padding:6px 10px;cursor:pointer}
+.zbtn:hover{border-color:var(--accent);color:var(--accent)}
 .mono{font-family:'JetBrains Mono',monospace}
 @keyframes hxPulse{0%,100%{opacity:1}50%{opacity:.3}}
 #stage{position:absolute;inset:0;background:#070707}
@@ -189,6 +191,37 @@ background:#0a0a0a;transition:left .2s}
           <div class="mono" style="font-size:10px;line-height:1.6;color:var(--muted);margin-top:6px">Object is kept inside the centre zone on both axes — drag the corners of the guide on the video, or use the slider. An edge-clipped box forces an immediate zoom-out.</div>
         </div>
         <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
+          <div style="display:flex;justify-content:space-between;align-items:baseline">
+            <span style="font:600 12px 'Archivo',sans-serif;letter-spacing:.04em">Move speed</span>
+            <span class="mono" id="speedLbl" style="font:600 16px 'JetBrains Mono',monospace;color:var(--accent)">30</span>
+          </div>
+          <input type="range" id="speedRange" min="1" max="100" value="30" style="margin-top:10px">
+          <div class="mono" style="font-size:10px;line-height:1.6;color:var(--muted);margin-top:6px">How fast the head physically pans and tilts: 100 is the camera's full rate (~7&deg;/s), 10 is about 0.6&deg;/s. Slow machinery is tracked perfectly well at a low speed and looks far smoother. Try this before changing approach/step.</div>
+          <div class="mono" id="speedZones" style="font-size:10px;line-height:1.7;color:var(--muted);margin-top:8px"></div>
+          <div class="mono" style="font-size:10px;line-height:1.6;color:var(--dim);margin-top:4px">Speed scales with how far off centre the target is, so fine tracking stays gentle while a big recovery slew still moves. This slider sets the ceiling; the bands are percentages of it (tune them under ADVANCED).</div>
+        </div>
+        <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font:600 12px 'Archivo',sans-serif;letter-spacing:.04em">Work zone</span>
+            <label style="display:flex;gap:6px;align-items:center;font:400 10.5px 'Archivo',sans-serif;color:var(--muted)">
+              <input type="checkbox" id="zoneOn"> restrict steering
+            </label>
+          </div>
+          <div class="mono" style="font-size:10px;line-height:1.6;color:var(--muted);margin-top:6px">Aim the camera at each edge of the site, then capture it. Steering will not pan or tilt past these bearings — it stops at the edge rather than snapping back, so it never fights a machine that walks out of the area.</div>
+          <div class="mono" id="zoneLive" style="font-size:11px;color:var(--accent);margin-top:8px">pan — · tilt —</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+            <button class="zbtn" onclick="zoneCapture('left')">Set left</button>
+            <button class="zbtn" onclick="zoneCapture('right')">Set right</button>
+            <button class="zbtn" onclick="zoneCapture('top')">Set top</button>
+            <button class="zbtn" onclick="zoneCapture('bottom')">Set bottom</button>
+            <button class="zbtn" onclick="zoneCapture('home')">Set home</button>
+          </div>
+          <div class="mono" id="zoneVals" style="font-size:10px;line-height:1.7;color:var(--muted);margin-top:8px"></div>
+          <label style="display:flex;gap:6px;align-items:center;font:400 10.5px 'Archivo',sans-serif;color:var(--muted);margin-top:8px">
+            <input type="checkbox" id="parkOn"> return to home when nothing is found
+          </label>
+        </div>
+        <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
           <div class="h2">FOLLOW PRIORITY <span class="mono" style="font-weight:400;font-size:9px;color:var(--dim);letter-spacing:0"> — order = precedence · unchecked = never followed</span></div>
           <div id="prio" style="display:flex;flex-direction:column;gap:2px"></div>
         </div>
@@ -280,10 +313,11 @@ function mapModelToPct(x, y, w, h) {
   var mw = m.modelWidth || 640, mh = m.modelHeight || 640;
   var vw = m.videoWidth || mw, vh = m.videoHeight || mh;
   var sm = m.scaleModeName || "stretch";
+  /* Mirrors MAP.h: Model.c's larod preprocessing is a plain resize with no
+     padding, whatever scaleMode reports, so there is no letterbox pad to undo.
+     Keep this in step with MAP.h -- they must agree or the on-screen boxes and
+     the burned-in ones disagree. */
   var sx = vw / mw, sy = vh / mh, padY = 0;
-  if (sm.charAt(0) === "l") {              /* letterbox */
-    var s = mw / vw; padY = (mh - vh * s) / 2; sx = 1 / s; sy = 1 / s;
-  }
   return {
     x: (x * sx) / vw * 100, y: ((y - padY) * sy) / vh * 100,
     w: (w * sx) / vw * 100, h: ((h - 0) * sy) / vh * 100
@@ -293,11 +327,9 @@ function pctToModel(px, py) {              /* inverse, for AOI editing */
   var m = S.modelCfg || {};
   var mw = m.modelWidth || 640, mh = m.modelHeight || 640;
   var vw = m.videoWidth || mw, vh = m.videoHeight || mh;
-  var sm = m.scaleModeName || "stretch";
-  if (sm.charAt(0) === "l") {
-    var s = mw / vw, padY = (mh - vh * s) / 2;
-    return { x: px / 100 * vw * s, y: py / 100 * vh * s + padY };
-  }
+  /* Inverse of mapModelToPct, and it has to drop the letterbox branch for the
+     same reason: preprocessing never pads, so there is nothing to add back.
+     Leaving it in here would have made AOI edits land offset from the boxes. */
   return { x: px / 100 * mw, y: py / 100 * mh };
 }
 function modelToPctPoint(x, y) {
@@ -321,6 +353,57 @@ function savePtz(mut) {
   mut(p);
   S.settings.ptz = p;
   return saveSettings({ ptz: p });
+}
+/* Sends the WHOLE ptz_zone object every time, on purpose: a settings POST
+   replaces a nested object rather than merging into it, so posting a subset
+   silently deletes the keys left out. */
+function saveZone(mut) {
+  var z = JSON.parse(JSON.stringify((S.settings && S.settings.ptz_zone) || {}));
+  mut(z);
+  S.settings.ptz_zone = z;
+  renderZone();
+  return saveSettings({ ptz_zone: z });
+}
+/* Capture an edge from where the operator has just aimed the camera, so the
+   zone is set by driving the head rather than working out bearings by hand. */
+function zoneCapture(which) {
+  jget("status").then(function (st) {
+    var p = (st && st.ptz) || {};
+    if (typeof p.pan !== "number" || typeof p.tilt !== "number") {
+      alert("Camera position not available yet — try again in a second.");
+      return;
+    }
+    saveZone(function (z) {
+      if (which === "left")   z.panMin  = +p.pan.toFixed(2);
+      if (which === "right")  z.panMax  = +p.pan.toFixed(2);
+      if (which === "bottom") z.tiltMin = +p.tilt.toFixed(2);
+      if (which === "top")    z.tiltMax = +p.tilt.toFixed(2);
+      if (which === "home") {
+        z.homePan  = +p.pan.toFixed(2);
+        z.homeTilt = +p.tilt.toFixed(2);
+        if (typeof p.zoom === "number") z.homeZoom = Math.round(p.zoom);
+      }
+    });
+  });
+}
+function zoneWidth(z) {
+  if (!z || typeof z.panMin !== "number" || typeof z.panMax !== "number") return "—";
+  var w = z.panMax - z.panMin;
+  if (w >= 359.9) return "360° (unrestricted)";
+  w = ((z.panMax - z.panMin) % 360 + 360) % 360;   /* clockwise arc */
+  return w.toFixed(1) + "°";
+}
+function renderZone() {
+  var z = (S.settings && S.settings.ptz_zone) || {};
+  var el = $("zoneVals");
+  if (!el) return;
+  var f = function (v) { return (typeof v === "number") ? v.toFixed(1) + "°" : "—"; };
+  el.innerHTML =
+    '<div>pan &nbsp;<b>' + f(z.panMin) + '</b> → <b>' + f(z.panMax) + '</b> &nbsp;· width <b>' + zoneWidth(z) + '</b></div>' +
+    '<div>tilt <b>' + f(z.tiltMin) + '</b> → <b>' + f(z.tiltMax) + '</b></div>' +
+    '<div>home <b>' + f(z.homePan) + '</b> / <b>' + f(z.homeTilt) + '</b> · zoom <b>' + (z.homeZoom || 1) + '</b></div>';
+  if ($("zoneOn")) $("zoneOn").checked = !!z.enabled;
+  if ($("parkOn")) $("parkOn").checked = !!z.parkEnabled;
 }
 function restartApp() {
   fetch("/axis-cgi/applications/control.cgi?action=restart&package=heavyx",
@@ -354,6 +437,11 @@ function initFromSettings() {
   $("marginRange").value = ptz.marginPercent || 33;
   $("marginLbl").textContent = (ptz.marginPercent || 33) + "%";
   $("gpct").textContent = ptz.marginPercent || 33;
+  var spd = ptz.moveSpeed || 30;
+  $("speedRange").value = spd;
+  $("speedLbl").textContent = spd;
+  renderSpeedZones(spd);
+  renderZone();
   var prio = (ptz.priority || []).slice();
   S.enabledSet = new Set(prio);
   S.displayOrder = prio.concat(S.allLabels.filter(function (l) { return prio.indexOf(l) < 0; }));
@@ -384,6 +472,16 @@ function pollStatus() {
     S.status = st;
     S.dets = (st.labels && st.labels.detections) || [];
     S.spark.push(S.dets.length); if (S.spark.length > 60) S.spark.shift();
+    /* The app already caches the head's bearing, so read it from status
+       rather than hitting ptz.cgi from the browser as well. */
+    var zl = $("zoneLive"), p = st.ptz || {};
+    if (zl) {
+      zl.textContent = (typeof p.pan === "number")
+        ? "pan " + p.pan.toFixed(1) + "°  ·  tilt " + p.tilt.toFixed(1) + "°" +
+          (p.inZone === false ? "   — OUTSIDE ZONE" : "")
+        : "pan —  ·  tilt —";
+      zl.style.color = (p.inZone === false) ? "var(--fail)" : "var(--accent)";
+    }
     render();
   }).catch(function () {
     $("eyebrow").textContent = "APP UNREACHABLE";
@@ -434,11 +532,18 @@ function render() {
   S.dets.forEach(function (d) {
     if ((d.c || 0) < th) return;
     var p = mapModelToPct(d.x, d.y, d.w, d.h);
+    /* Clamp to the video area. A machine hard against the frame edge gives a
+       detection at or below x=0 (seen live: x=-2), and an unclamped negative
+       percentage positions the box outside the video, floating in the page
+       background to the left of the picture. */
+    var x0 = Math.max(0, p.x), y0 = Math.max(0, p.y);
+    var x1 = Math.min(100, p.x + p.w), y1 = Math.min(100, p.y + p.h);
+    if (x1 - x0 <= 0 || y1 - y0 <= 0) return;
     var div = document.createElement("div");
     var isT = tracking && d.label === target;
     div.className = "det-box" + (isT ? " target" : "") + (isT && clipped ? " clipped" : "");
-    div.style.left = p.x + "%"; div.style.top = p.y + "%";
-    div.style.width = p.w + "%"; div.style.height = p.h + "%";
+    div.style.left = x0 + "%"; div.style.top = y0 + "%";
+    div.style.width = (x1 - x0) + "%"; div.style.height = (y1 - y0) + "%";
     div.style.opacity = S.aoiEdit ? ".4" : "1";
     var tag = document.createElement("div");
     tag.className = "det-tag";
@@ -566,7 +671,16 @@ function renderAdv() {
   var rows = [
     ["deadband (quiet zone)", p.deadband], ["approach / step", p.approach],
     ["EMA smoothing α", p.emaAlpha], ["target stickiness", (p.stickySeconds || 5) + " s"],
-    ["loss → zoom-out after", (p.lossZoomoutSeconds || 6) + " s"],
+    ["move speed", (p.moveSpeed || 30) + " / 100"],
+    ["speed bands", (p.zoneNearPct || 35) + "/" + (p.zoneMidPct || 65) + "/" +
+                    (p.zoneFarPct || 100) + "% of it"],
+    ["band edges", ((p.zoneNearEdge || 0.10) * 100).toFixed(0) + "% · " +
+                   ((p.zoneMidEdge || 0.25) * 100).toFixed(0) + "% off centre"],
+    ["tick rate", (p.tickHz || 5) + " Hz"],
+    ["zoom min interval", (p.zoomSeconds || 1.5) + " s"],
+    ["loss → zoom-out after", (p.lossZoomoutSeconds || 25) + " s"],
+    ["loss zoom-out step", (p.lossZoomoutStep || -700) + " × " + (p.lossZoomoutMaxSteps || 4)],
+    ["edge zoom-out step", (p.edgeZoomStep || -500) + " / " + (p.edgeZoomSeconds || 2) + " s"],
     ["log cap", (p.logMaxKB || 1024) + " KB"]
   ];
   $("adv").innerHTML = rows.map(function (r) {
@@ -658,6 +772,40 @@ $("marginRange").addEventListener("input", function () {
 $("marginRange").addEventListener("change", function () {
   var v = +this.value;
   savePtz(function (p) { p.marginPercent = v; });
+});
+
+/* The three bands are percentages of moveSpeed, so showing the resulting
+   speeds makes the slider's effect on each band visible as you drag it. */
+function renderSpeedZones(base) {
+  var el = $("speedZones"); if (!el) return;
+  var p = (S.settings && S.settings.ptz) || {};
+  var nE = (p.zoneNearEdge != null ? p.zoneNearEdge : 0.10) * 100;
+  var mE = (p.zoneMidEdge  != null ? p.zoneMidEdge  : 0.25) * 100;
+  var nP = p.zoneNearPct != null ? p.zoneNearPct : 35;
+  var mP = p.zoneMidPct  != null ? p.zoneMidPct  : 65;
+  var fP = p.zoneFarPct  != null ? p.zoneFarPct  : 100;
+  var r = function (pc) { return Math.max(1, Math.round(base * pc / 100)); };
+  el.innerHTML =
+    '<div>near (&lt;' + nE.toFixed(0) + '% off centre) &nbsp;<b>' + r(nP) + '</b></div>' +
+    '<div>mid &nbsp;(&lt;' + mE.toFixed(0) + '%) &nbsp;<b>' + r(mP) + '</b></div>' +
+    '<div>far &nbsp;(beyond) &nbsp;<b>' + r(fP) + '</b></div>';
+}
+$("speedRange").addEventListener("input", function () {
+  $("speedLbl").textContent = this.value;
+  renderSpeedZones(+this.value);
+});
+$("speedRange").addEventListener("change", function () {
+  var v = +this.value;
+  savePtz(function (p) { p.moveSpeed = v; });
+});
+
+$("zoneOn").addEventListener("change", function () {
+  var v = this.checked;
+  saveZone(function (z) { z.enabled = v; });
+});
+$("parkOn").addEventListener("change", function () {
+  var v = this.checked;
+  saveZone(function (z) { z.parkEnabled = v; });
 });
 
 /* margin corner drag */

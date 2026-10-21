@@ -110,6 +110,45 @@ int sd_create_zip(const char* output_path);
 void sd_set_busy(int busy);
 int  sd_is_busy(void);
 
+/**
+ * @brief Render detections as YOLO label text into a malloc'd string.
+ *
+ * Must run on the main thread: the detections cJSON is freed as soon as the
+ * inference hook returns, so the text has to be produced before the capture
+ * is handed to the writer thread. Returns "" when there are no detections,
+ * which is a valid negative sample rather than an error.
+ */
+char* render_yolo_labels(const cJSON* detections, int modelWidth, int modelHeight);
+
+/**
+ * @brief Start/stop the background SD capture writer thread.
+ *
+ * Encoding and writing a capture inline in the inference loop stalled the
+ * whole GLib main thread for 12-20 s on a live camera (see Output_helpers.c).
+ * All of that now happens on this thread instead.
+ */
+int  sd_writer_start(void);
+void sd_writer_stop(void);
+
+/**
+ * @brief Hand a captured frame to the writer thread.
+ *
+ * Takes ownership of @p rgb and @p labels unconditionally -- including when
+ * the queue is full and the capture is dropped -- so the caller never frees
+ * them. Dropping is deliberate: losing a training frame beats stalling
+ * detection.
+ *
+ * @param rgb     malloc'd RGB24 frame (from Model_CopyFullFrameRGB).
+ * @param labels  malloc'd YOLO label text; "" is a valid negative sample.
+ * @return 1 if queued, 0 if dropped.
+ */
+int  sd_enqueue_capture(unsigned char* rgb, int w, int h, char* labels, double ts);
+
+/** @brief Image count maintained by the writer (avoids a readdir per capture). */
+int  sd_image_count_cached(void);
+void sd_image_count_reset(void);
+int  sd_dropped_count(void);
+
 #ifdef __cplusplus
 }
 #endif

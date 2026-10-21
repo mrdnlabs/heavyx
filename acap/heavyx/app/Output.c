@@ -87,10 +87,94 @@ static gboolean Output_DeactivateExpired(gpointer user_data) {
     return TRUE;
 }
 
+/* HeavyX: SD capture for the fine-tuning loop. Writes a clean full frame plus a
+ * YOLO label file holding the model's OWN PREDICTIONS (correct them before
+ * training).
+ *   interval      seconds between captures while a label event is ACTIVE
+ *   idleInterval  seconds between captures when NOTHING is detected (0 = off).
+ *                 Idle frames are what let an auditing model find machinery
+ *                 HeavyX missed entirely, and double as true-negative samples.
+ *   maxImages     stop after this many files on disk
+ * Lives in its own function because Output() early-returns on empty frames,
+ * which is exactly when the idle path needs to run. */
+static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) {
+    cJSON* settings = ACAP_Get_Config("settings");
+    if (!settings)
+        return;
+    cJSON* sd_cfg = cJSON_GetObjectItem(settings, "sd_capture");
+    if (!sd_cfg || !cJSON_IsTrue(cJSON_GetObjectItem(sd_cfg, "enabled"))) {
+        sd_any_event_was_active = 0;
+        last_sd_output_time_ms  = 0;
+        return;
+    }
+    if (sd_is_busy())
+        return;
+
+    cJSON* j;
+    int interval_sec = (j = cJSON_GetObjectItem(sd_cfg, "interval"))     ? j->valueint : 15;
+    int idle_sec     = (j = cJSON_GetObjectItem(sd_cfg, "idleInterval")) ? j->valueint : 0;
+    int max_images   = (j = cJSON_GetObjectItem(sd_cfg, "maxImages"))    ? j->valueint : 20000;
+    if (max_images <= 0)
+        max_images = 20000;
+
+    int any_event_active = 0;
+    for (int i = 0; i < eventsCache_len; ++i)
+        if (eventsCache[i].state == 1) { any_event_active = 1; break; }
+
+    double now_ts = ACAP_DEVICE_Timestamp();
+    int do_capture = 0;
+    if (any_event_active) {
+        int first_activation = !sd_any_event_was_active;
+        do_capture = first_activation ||
+                     (now_ts - last_sd_output_time_ms >= (double)interval_sec * 1000.0);
+    } else {
+        sd_any_event_was_active = 0;
+        do_capture = idle_sec > 0 &&
+                     (now_ts - last_sd_output_time_ms >= (double)idle_sec * 1000.0);
+    }
+    if (!do_capture)
+        return;
+
+    int img_count = sd_image_count_cached();
+    if (img_count >= max_images)
+        return;
+
+    /* The HD frame buffer is only produced on frames that asked for it, so
+     * the first eligible tick places the request and the next one -- about
+     * one inference later -- actually captures. last_sd_output_time_ms is
+     * left alone here so that next tick still sees itself as due. */
+    int fw = 0, fh = 0;
+    unsigned char* rgb = Model_CopyFullFrameRGB(&fw, &fh, NULL);
+    if (!rgb) {
+        Model_RequestFullFrame();
+        return;
+    }
+
+    /* Rendered here because the detections JSON dies with the hook. */
+    char* labels = render_yolo_labels(detections, modelWidth, modelHeight);
+
+    last_sd_output_time_ms = now_ts;
+    if (any_event_active)
+        sd_any_event_was_active = 1;
+
+    /* Hands off ownership of rgb and labels either way -- see the header. */
+    sd_enqueue_capture(rgb, fw, fh, labels, now_ts);
+    /* Deliberately no request here: the gate self-clears, so the buffer goes
+     * away after this frame and the next interval asks for a fresh one.
+     * Pre-requesting would leave a frame sitting until the next interval and
+     * we would save an image a whole interval out of date. */
+
+    ACAP_STATUS_SetNumber("sd_capture", "count", sd_image_count_cached());
+    ACAP_STATUS_SetNumber("sd_capture", "dropped", sd_dropped_count());
+    if (sd_image_count_cached() >= max_images)
+        LOG_WARN("%s: SD capture reached max %d images\n", __func__, max_images);
+}
+
 void Output(cJSON* detections, int modelWidth, int modelHeight) {
     if (!detections || cJSON_GetArraySize(detections) == 0) {
         cJSON* emptyArr = cJSON_CreateArray();
         ACAP_STATUS_SetObject("labels", "detections", emptyArr);
+        sd_capture_tick(emptyArr, modelWidth, modelHeight);  /* idle/variety frames */
         cJSON_Delete(emptyArr);
         return;
     }
@@ -325,58 +409,7 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
         }
     }
 
-    // --- SD Capture: event-driven full-frame capture ---
-    // Reads sd_capture settings; triggers on first active event, then at configured interval.
-    cJSON* sd_cfg    = cJSON_GetObjectItem(settings, "sd_capture");
-    int    sd_enable = sd_cfg && cJSON_IsTrue(cJSON_GetObjectItem(sd_cfg, "enabled"));
-    int    sd_interval_sec = (sd_cfg && cJSON_GetObjectItem(sd_cfg, "interval")) ?
-                             cJSON_GetObjectItem(sd_cfg, "interval")->valueint : 2;
-    int    sd_interval_ms  = sd_interval_sec * 1000;
-    int    max_images      = 2000;
-
-    // Check if any label event is currently HIGH
-    int any_event_active = 0;
-    for (int i = 0; i < eventsCache_len; ++i)
-        if (eventsCache[i].state == 1) { any_event_active = 1; break; }
-
-    if (!any_event_active) {
-        // All events went low — reset timer so next activation captures immediately
-        last_sd_output_time_ms = 0;
-        sd_any_event_was_active = 0;
-    } else if (sd_enable && !sd_is_busy()) {
-        int img_count = sd_count_images();
-        if (img_count < max_images && ensure_sd_images_directory() && ensure_sd_labels_directory()) {
-            double now_ts = ACAP_DEVICE_Timestamp();
-            int first_activation = !sd_any_event_was_active;
-            if (first_activation || (now_ts - last_sd_output_time_ms >= sd_interval_ms)) {
-                last_sd_output_time_ms = now_ts;
-                sd_any_event_was_active = 1;
-                unsigned full_jpeg_size = 0;
-                unsigned char* full_jpeg = Model_GetFullFrameJPEG(&full_jpeg_size);
-                if (full_jpeg && full_jpeg_size > 0) {
-                    char fname_img[320], fname_lbl[320];
-                    snprintf(fname_img, sizeof(fname_img), "%s/images/%.0f.jpg", SD_FOLDER, now_ts);
-                    snprintf(fname_lbl, sizeof(fname_lbl), "%s/labels/%.0f.txt", SD_FOLDER, now_ts);
-                    if (save_jpeg_to_file(fname_img, full_jpeg, full_jpeg_size)) {
-                        if (!save_yolo_labels_to_file(fname_lbl, detections, modelWidth, modelHeight))
-                            LOG_WARN("%s: Failed to save YOLO labels: %s\n", __func__, fname_lbl);
-                    } else {
-                        LOG_WARN("%s: Failed to save full frame: %s\n", __func__, fname_img);
-                    }
-                    free(full_jpeg);
-                    // Update stored image count in status
-                    ACAP_STATUS_SetNumber("sd_capture", "count", img_count + 1);
-                    if (img_count + 1 >= max_images)
-                        LOG_WARN("%s: SD capture reached max %d images\n", __func__, max_images);
-                } else {
-                    LOG_WARN("%s: Full frame JPEG unavailable\n", __func__);
-                }
-            }
-        }
-    } else if (!sd_enable) {
-        sd_any_event_was_active = 0;
-        last_sd_output_time_ms  = 0;
-    }
+    sd_capture_tick(detections, modelWidth, modelHeight);
 
     LOG_TRACE("%s>\n", __func__);
 }
