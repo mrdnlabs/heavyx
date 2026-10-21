@@ -473,24 +473,206 @@ int sd_clear_directories(void)
     return 1;
 }
 
-int sd_create_zip(const char* output_path)
+/* ------------------------------------------------------------------
+ * SD export: a tar streamed straight off the card.
+ *
+ * The old export zipped everything into /tmp -- which is RAM on the camera --
+ * then malloc'd a second full copy to send it. At a few thousand captures that
+ * is twice the 2 GB device's free memory. This writes a plain ustar archive in
+ * 64 KB chunks through the caller's writer, so memory use is the name list
+ * plus one buffer however large the batch. The exact archive size is known
+ * before the first byte, so the caller can send a real Content-Length.
+ * ------------------------------------------------------------------ */
+
+#define SD_STEM_MAX 48
+
+typedef struct {
+    char stem[SD_STEM_MAX];
+    unsigned long long jpg_size;
+    long long txt_size;            /* -1: the image has no label file */
+    time_t jpg_mtime, txt_mtime;
+} sd_tar_entry;
+
+struct sd_tar_plan {
+    sd_tar_entry* e;
+    int n;
+    unsigned long long bytes;
+};
+
+static int cmp_stem(const void* a, const void* b)
 {
-    if (!output_path) return 0;
-    remove(output_path);  /* Remove any stale file first */
+    return strcmp((const char*)a, (const char*)b);
+}
 
-    /* Build command: cd into SD_FOLDER, then zip images/ and labels/ */
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-        "cd \"%s\" && zip -q -r \"%s\" images labels 2>/dev/null",
-        SD_FOLDER, output_path);
+static unsigned long long tar_padded(unsigned long long size)
+{
+    return (size + 511) & ~511ULL;
+}
 
-    int ret = system(cmd);
-    if (ret != 0) {
-        /* zip not available — fall back to tar+gzip */
-        snprintf(cmd, sizeof(cmd),
-            "cd \"%s\" && tar czf \"%s\" images labels 2>/dev/null",
-            SD_FOLDER, output_path);
-        ret = system(cmd);
+sd_tar_plan* sd_tar_plan_create(const char* after, int count, int* total, int* remaining)
+{
+    if (total) *total = 0;
+    if (remaining) *remaining = 0;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/images", SD_FOLDER);
+    DIR* d = opendir(path);
+
+    /* Every image name, then sort: capture names are fixed-width timestamps,
+     * so name order is capture order and "after" is a stable cursor even
+     * while the writer keeps adding files. */
+    char (*stems)[SD_STEM_MAX] = NULL;
+    int n = 0, cap = 0;
+    struct dirent* de;
+    while (d && (de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (de->d_name[0] == '.' || len < 5 || len - 4 >= SD_STEM_MAX ||
+            strcmp(de->d_name + len - 4, ".jpg") != 0)
+            continue;
+        if (n == cap) {
+            int ncap = cap ? cap * 2 : 1024;
+            void* p = realloc(stems, (size_t)ncap * SD_STEM_MAX);
+            if (!p) break;
+            stems = p;
+            cap = ncap;
+        }
+        memcpy(stems[n], de->d_name, len - 4);
+        stems[n][len - 4] = '\0';
+        n++;
     }
-    return (ret == 0) ? 1 : 0;
+    if (d) closedir(d);
+    if (n > 1)
+        qsort(stems, (size_t)n, SD_STEM_MAX, cmp_stem);
+
+    int first = 0;
+    if (after && after[0])
+        while (first < n && strcmp(stems[first], after) <= 0)
+            first++;
+    int take = n - first;
+    if (count > 0 && count < take)
+        take = count;
+    if (total) *total = n;
+    if (remaining) *remaining = n - first - take;
+
+    sd_tar_plan* plan = calloc(1, sizeof(*plan));
+    if (!plan) {
+        free(stems);
+        return NULL;
+    }
+    plan->e = take > 0 ? calloc((size_t)take, sizeof(sd_tar_entry)) : NULL;
+    if (take > 0 && !plan->e) {
+        free(stems);
+        free(plan);
+        return NULL;
+    }
+    for (int i = 0; i < take; i++) {
+        const char* stem = stems[first + i];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/images/%s.jpg", SD_FOLDER, stem);
+        if (stat(path, &st) != 0)
+            continue;              /* vanished since the listing */
+        sd_tar_entry* e = &plan->e[plan->n++];
+        snprintf(e->stem, sizeof(e->stem), "%s", stem);
+        e->jpg_size = (unsigned long long)st.st_size;
+        e->jpg_mtime = st.st_mtime;
+        plan->bytes += 512 + tar_padded(e->jpg_size);
+        snprintf(path, sizeof(path), "%s/labels/%s.txt", SD_FOLDER, stem);
+        if (stat(path, &st) == 0) {
+            e->txt_size = (long long)st.st_size;
+            e->txt_mtime = st.st_mtime;
+            plan->bytes += 512 + tar_padded((unsigned long long)e->txt_size);
+        } else {
+            e->txt_size = -1;
+        }
+    }
+    plan->bytes += 1024;           /* two zero blocks end the archive */
+    free(stems);
+    return plan;
+}
+
+int sd_tar_plan_images(const sd_tar_plan* p)              { return p ? p->n : 0; }
+unsigned long long sd_tar_plan_bytes(const sd_tar_plan* p) { return p ? p->bytes : 0; }
+const char* sd_tar_plan_last(const sd_tar_plan* p)        { return p && p->n ? p->e[p->n - 1].stem : ""; }
+
+void sd_tar_plan_free(sd_tar_plan* p)
+{
+    if (!p) return;
+    free(p->e);
+    free(p);
+}
+
+static void tar_header(unsigned char h[512], const char* name,
+                       unsigned long long size, time_t mtime)
+{
+    memset(h, 0, 512);
+    snprintf((char*)h, 100, "%s", name);
+    memcpy(h + 100, "0000644", 8);
+    memcpy(h + 108, "0000000", 8);
+    memcpy(h + 116, "0000000", 8);
+    snprintf((char*)h + 124, 12, "%011llo", size);
+    snprintf((char*)h + 136, 12, "%011llo", (unsigned long long)mtime);
+    h[156] = '0';                  /* regular file */
+    memcpy(h + 257, "ustar", 6);
+    memcpy(h + 263, "00", 2);
+    memset(h + 148, ' ', 8);       /* checksum is summed over spaces */
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++)
+        sum += h[i];
+    snprintf((char*)h + 148, 8, "%06o", sum);
+    h[155] = ' ';
+}
+
+/* Writes exactly the size the plan promised: a file that shrank or vanished
+ * since it was stat'ed is zero-filled, so Content-Length stays true. */
+static int tar_put_file(sd_tar_write_fn write, void* ctx, unsigned char* buf,
+                        size_t bufsz, const char* name, const char* path,
+                        unsigned long long size, time_t mtime)
+{
+    tar_header(buf, name, size, mtime);
+    if (!write(ctx, buf, 512))
+        return 0;
+    FILE* f = fopen(path, "rb");
+    unsigned long long left = tar_padded(size);
+    unsigned long long data = size;
+    while (left > 0) {
+        size_t want = left < bufsz ? (size_t)left : bufsz;
+        size_t from_file = data < want ? (size_t)data : want;
+        size_t got = (f && from_file) ? fread(buf, 1, from_file, f) : 0;
+        memset(buf + got, 0, want - got);
+        data -= from_file;
+        left -= want;
+        if (!write(ctx, buf, want)) {
+            if (f) fclose(f);
+            return 0;
+        }
+    }
+    if (f) fclose(f);
+    return 1;
+}
+
+int sd_tar_plan_write(const sd_tar_plan* p, sd_tar_write_fn write, void* ctx)
+{
+    if (!p || !write) return 0;
+    const size_t bufsz = 64 * 1024;
+    unsigned char* buf = malloc(bufsz);
+    if (!buf) return 0;
+    int ok = 1;
+    char name[100], path[512];
+    for (int i = 0; ok && i < p->n; i++) {
+        const sd_tar_entry* e = &p->e[i];
+        snprintf(name, sizeof(name), "images/%s.jpg", e->stem);
+        snprintf(path, sizeof(path), "%s/%s", SD_FOLDER, name);
+        ok = tar_put_file(write, ctx, buf, bufsz, name, path, e->jpg_size, e->jpg_mtime);
+        if (ok && e->txt_size >= 0) {
+            snprintf(name, sizeof(name), "labels/%s.txt", e->stem);
+            snprintf(path, sizeof(path), "%s/%s", SD_FOLDER, name);
+            ok = tar_put_file(write, ctx, buf, bufsz, name, path,
+                              (unsigned long long)e->txt_size, e->txt_mtime);
+        }
+    }
+    if (ok) {
+        memset(buf, 0, 1024);
+        ok = write(ctx, buf, 1024);
+    }
+    free(buf);
+    return ok;
 }

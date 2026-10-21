@@ -585,64 +585,39 @@ ImageProcess(gpointer data) {
  * SD Capture: download zip and clear endpoints
  * ------------------------------------------------------------------ */
 
+static int sd_download_write(void* ctx, const void* buf, size_t len) {
+    return ACAP_HTTP_Respond_Data((ACAP_HTTP_Response)ctx, len, buf);
+}
+
+/* GET sd_download[?after=<name>&count=N] -> streamed .tar, oldest first.
+ * Batches chain through the X-HeavyX-Last / X-HeavyX-Remaining headers.
+ * No sd_busy here: captures carry on (the name list is a snapshot), and
+ * sd_clear cannot interleave because FastCGI requests run one at a time. */
 static void HTTP_ENDPOINT_sd_download(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request) {
-    (void)request;
-    const char* tmp_path = "/tmp/heavyx_export.zip";
-    const char* fallback  = "/tmp/heavyx_export.tar.gz";
+    const char* after = ACAP_HTTP_Request_Param(request, "after");
+    const char* count_s = ACAP_HTTP_Request_Param(request, "count");
+    int count = count_s ? atoi(count_s) : 0;
 
-    if (sd_is_busy()) {
-        ACAP_HTTP_Respond_Error(response, 503, "SD capture busy, try again later");
-        return;
-    }
-    sd_set_busy(1);
-
-    int ok = sd_create_zip(tmp_path);
-    const char* out_path = tmp_path;
-    const char* content_type = "application/zip";
-    const char* dl_filename  = "heavyx_export.zip";
-
-    if (!ok) {
-        /* zip failed, try the tar.gz fallback path */
-        ok = sd_create_zip(fallback);  /* sd_create_zip tries tar.gz internally */
-        if (ok) {
-            out_path      = fallback;
-            content_type  = "application/gzip";
-            dl_filename   = "heavyx_export.tar.gz";
-        }
-    }
-
-    if (!ok) {
-        sd_set_busy(0);
-        ACAP_HTTP_Respond_Error(response, 500, "Failed to create archive");
-        return;
-    }
-
-    /* Serve the file */
-    FILE* f = fopen(out_path, "rb");
-    if (!f) {
-        sd_set_busy(0);
-        ACAP_HTTP_Respond_Error(response, 500, "Archive not found");
-        return;
-    }
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    unsigned char* buf = malloc(fsize);
-    if (!buf) {
-        fclose(f);
-        sd_set_busy(0);
+    int total = 0, remaining = 0;
+    sd_tar_plan* plan = sd_tar_plan_create(after, count, &total, &remaining);
+    if (!plan) {
         ACAP_HTTP_Respond_Error(response, 500, "Out of memory");
         return;
     }
-    long nread = (long)fread(buf, 1, fsize, f);
-    fclose(f);
-    remove(out_path);
-
-    ACAP_HTTP_Header_FILE(response, dl_filename, content_type, (int)nread);
-    ACAP_HTTP_Respond_Data(response, (int)nread, buf);
-    free(buf);
-    sd_set_busy(0);
+    ACAP_HTTP_Respond_String(response,
+        "Content-Type: application/x-tar\r\n"
+        "Content-Disposition: attachment; filename=heavyx_export.tar\r\n"
+        "Content-Length: %llu\r\n"
+        "X-HeavyX-Total: %d\r\n"
+        "X-HeavyX-Images: %d\r\n"
+        "X-HeavyX-Remaining: %d\r\n"
+        "X-HeavyX-Last: %s\r\n"
+        "\r\n",
+        sd_tar_plan_bytes(plan), total, sd_tar_plan_images(plan), remaining,
+        sd_tar_plan_last(plan));
+    if (!sd_tar_plan_write(plan, sd_download_write, (void*)response))
+        LOG_WARN("%s: export aborted (client gone?)\n", __func__);
+    sd_tar_plan_free(plan);
 }
 
 static void HTTP_ENDPOINT_sd_clear(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request) {

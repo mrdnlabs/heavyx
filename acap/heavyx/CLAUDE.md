@@ -76,6 +76,11 @@ model/mqtt/advanced/cropping/crops/about/certificate).
 app · settings · status · model · mqtt · certs · crops · sd_download ·
 sd_clear · tracking (JSONL steering log; `?old=1` for the rotation)
 
+`sd_download` streams a tar straight off the SD card, paged by
+`?after=<stem>&count=N` (chain via the `X-HeavyX-Last`/`X-HeavyX-Remaining`
+headers); pull with repo-root `scripts/fetch_captures.py`. Never stage an
+export in /tmp or buffer it whole — /tmp is RAM on a 2 GB camera.
+
 ## Debug
 
 - `journalctl -f -u heavyx` on-camera (or systemlog.cgi?appname=heavyx).

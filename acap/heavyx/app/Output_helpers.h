@@ -98,11 +98,27 @@ int sd_count_images(void);
 int sd_clear_directories(void);
 
 /**
- * @brief Create a zip archive at output_path containing images/ and labels/ from SD_FOLDER.
- * @param output_path  Full path for the output .zip file.
- * @return 1 on success, 0 on error.
+ * @brief Streamed tar export of the SD captures (images/ + labels/).
+ *
+ * Nothing is staged in /tmp or buffered whole -- see Output_helpers.c for why
+ * that mattered. Create a plan, send sd_tar_plan_bytes() as Content-Length,
+ * then sd_tar_plan_write() pushes the archive through @p write in 64 KB chunks.
+ *
+ * @param after      Cursor: export only images whose name sorts after this
+ *                   stem (the previous batch's sd_tar_plan_last()); NULL or ""
+ *                   starts from the oldest.
+ * @param count      Max images in this batch; <= 0 means all remaining.
+ * @param total      Out: images on the card.
+ * @param remaining  Out: images after this batch.
  */
-int sd_create_zip(const char* output_path);
+typedef int (*sd_tar_write_fn)(void* ctx, const void* buf, size_t len);  /* 1 ok, 0 abort */
+typedef struct sd_tar_plan sd_tar_plan;
+sd_tar_plan*       sd_tar_plan_create(const char* after, int count, int* total, int* remaining);
+int                sd_tar_plan_images(const sd_tar_plan* p);
+unsigned long long sd_tar_plan_bytes(const sd_tar_plan* p);
+const char*        sd_tar_plan_last(const sd_tar_plan* p);
+int                sd_tar_plan_write(const sd_tar_plan* p, sd_tar_write_fn write, void* ctx);
+void               sd_tar_plan_free(sd_tar_plan* p);
 
 /**
  * @brief Prevent or allow SD card captures (used during download/clear).

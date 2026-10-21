@@ -369,12 +369,12 @@ $(document).ready(function() {
 
     $('#sd_download_btn').click(function() {
         var btn = $(this);
-        btn.prop('disabled', true).text('Creating archive…');
+        btn.prop('disabled', true).text('Downloading…');
         $('#sd_status_msg').text('');
         // Use a temporary anchor to trigger download
         var a = document.createElement('a');
         a.href = 'sd_download';
-        a.download = 'heavyx_export.zip';
+        a.download = 'heavyx_export.tar';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
