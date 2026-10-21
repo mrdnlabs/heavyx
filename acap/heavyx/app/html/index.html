@@ -222,6 +222,25 @@ background:#0a0a0a;transition:left .2s}
           </label>
         </div>
         <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font:600 12px 'Archivo',sans-serif;letter-spacing:.04em">Manual override</span>
+            <label style="display:flex;gap:6px;align-items:center;font:400 10.5px 'Archivo',sans-serif;color:var(--muted)">
+              <input type="checkbox" id="manualOn"> yield to manual control
+            </label>
+          </div>
+          <div class="mono" style="font-size:10px;line-height:1.6;color:var(--muted);margin-top:6px">When someone else moves the camera — this page, a VMS, a joystick, a preset — HeavyX stops steering and waits until they have left it alone for the hold time, then resumes from wherever they left it.</div>
+          <div style="display:flex;gap:10px;align-items:center;margin-top:8px">
+            <span class="mono" style="font-size:10px;color:var(--muted)">hold</span>
+            <input type="number" id="manualHold" min="5" max="3600" step="5" class="mono" style="width:70px;font-size:11px;background:var(--line2);color:#c9c4b8;border:1px solid var(--line2);padding:3px 6px">
+            <span class="mono" style="font-size:10px;color:var(--muted)">s after the last manual move</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+            <button class="zbtn" onclick="ptzHold(300)">Pause steering 5 min</button>
+            <button class="zbtn" onclick="ptzHold(0)">Resume now</button>
+          </div>
+          <div class="mono" id="manualState" style="font-size:10px;line-height:1.6;color:var(--dim);margin-top:8px"></div>
+        </div>
+        <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
           <div class="h2">FOLLOW PRIORITY <span class="mono" style="font-weight:400;font-size:9px;color:var(--dim);letter-spacing:0"> — order = precedence · unchecked = never followed</span></div>
           <div id="prio" style="display:flex;flex-direction:column;gap:2px"></div>
         </div>
@@ -372,6 +391,27 @@ function savePtz(mut) {
   S.settings.ptz = p;
   return saveSettings({ ptz: p });
 }
+/* Manual override. Pause/resume go through the ptzhold endpoint (POST), the
+   same one a VMS button or an Axis event rule can call. */
+function ptzHold(seconds) {
+  return fetch("ptzhold?seconds=" + seconds, { method: "POST", credentials: "same-origin" });
+}
+function renderManual() {
+  var p = (S.settings && S.settings.ptz) || {};
+  if ($("manualOn")) $("manualOn").checked = p.manualDetect !== false;
+  if ($("manualHold")) $("manualHold").value = p.manualHoldSeconds || 60;
+}
+function renderManualState(ptz) {
+  var el = $("manualState"); if (!el) return;
+  if (ptz.state === "manual") {
+    el.textContent = "HOLDING — " + (ptz.manualReason || "manual") + ", resumes in " +
+                     Math.ceil(ptz.manualRemaining || 0) + " s.";
+    el.style.color = "var(--warn)";
+  } else {
+    el.textContent = "Steering has the camera.";
+    el.style.color = "var(--dim)";
+  }
+}
 /* Burn-in. Whole overlay object every time, for the same replace-not-merge
    reason as ptz/ptz_zone. The app reconciles it live -- no restart. */
 function saveOverlay(mut) {
@@ -516,6 +556,7 @@ function initFromSettings() {
   $("speedLbl").textContent = spd;
   renderSpeedZones(spd);
   renderZone();
+  renderManual();
   loadBurnResolutions();
   var prio = (ptz.priority || []).slice();
   S.enabledSet = new Set(prio);
@@ -595,6 +636,7 @@ function render() {
   $("dotOverlay").style.background =
     overlay.state === "failed" ? "var(--fail)" : overlay.created ? "var(--ok)" : "#3a3830";
   renderBurnState(overlay);
+  renderManualState(ptz);
   $("dotPtz").style.background = !supported ? "#3a3830" : tracking ? "var(--accent)" : "var(--ok)";
   $("dotPtz").style.animation = tracking ? "hxPulse 1.4s infinite" : "none";
   $("msLbl").textContent = fault ? "—" : Math.round(model.averageTime || 0) + " MS";
@@ -650,6 +692,13 @@ function render() {
     meta = S.dets.length ? S.dets.length + " OBJECT" + (S.dets.length > 1 ? "S" : "") + " IN FRAME" : "WAITING FOR DETECTIONS ≥ " + th + "%";
   }
   else if (!enabled) { eyebrow = "STEERING PAUSED"; title = S.dets.length ? S.dets[0].label : "no machinery"; meta = "ENABLE CAMERA STEERING IN THE TRACK TAB"; }
+  else if (ptz.state === "manual") {
+    /* someone else has the camera; HeavyX is deliberately keeping its hands off */
+    eyebrow = "MANUAL CONTROL"; col = "var(--warn)";
+    title = S.dets.length ? S.dets[0].label : "operator";
+    meta = "STEERING RESUMES IN " + Math.ceil(ptz.manualRemaining || 0) + " S" +
+           (ptz.manualReason ? " · " + String(ptz.manualReason).toUpperCase() : "");
+  }
   else if (tracking) {
     eyebrow = clipped ? "CLIPPED — ZOOMING OUT" : "TRACKING"; col = clipped ? "var(--warn)" : "var(--accent)";
     title = target;
@@ -875,6 +924,16 @@ $("speedRange").addEventListener("input", function () {
 $("speedRange").addEventListener("change", function () {
   var v = +this.value;
   savePtz(function (p) { p.moveSpeed = v; });
+});
+
+$("manualOn").addEventListener("change", function () {
+  var v = this.checked;
+  savePtz(function (p) { p.manualDetect = v; });
+});
+$("manualHold").addEventListener("change", function () {
+  var v = Math.max(5, Math.min(3600, +this.value || 60));
+  this.value = v;
+  savePtz(function (p) { p.manualHoldSeconds = v; });
 });
 
 $("burnOn").addEventListener("change", function () {

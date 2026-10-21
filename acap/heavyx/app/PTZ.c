@@ -135,6 +135,28 @@ static int             cmd_has = 0;
 static pthread_t       cmd_thread;
 static volatile int    cmd_run = 0;
 
+/* ------------------------------------------------------- manual override
+ * HeavyX steps aside when a person moves the camera. The PTZ control queue
+ * cannot do this for us: an ACAP's VAPIX service account is admin-level, so
+ * in the queue it outranks every Operator and ties with -- and, commanding
+ * several times a second, permanently outlasts -- a human Administrator.
+ * So we detect it instead: we know when we last commanded the head, and we
+ * read where it actually is twice a second. Movement we did not ask for is
+ * someone else, and we hold off until they have been quiet for a while.
+ *
+ * All of this state is main-thread only, except the request/publish pair
+ * under hold_lock, which is how the HTTP thread asks for a pause. */
+static gint64 last_cmd_us = 0, last_zoom_cmd_us = 0;
+static int    last_cmd_spd = 30;
+static gint64 manual_until_us = 0;
+static int    manual_was = 0;
+static char   manual_reason[48] = "";
+static pthread_mutex_t hold_lock = PTHREAD_MUTEX_INITIALIZER;
+static int    hold_req_pending = 0;
+static double hold_req_seconds = 0;
+static double hold_pub_remaining = 0;
+static char   hold_pub_reason[48] = "";
+
 /* Where the head is actually pointing, refreshed by the sender thread.
  * The work zone is defined in absolute degrees, so steering has to know the
  * real position -- but querying it is an HTTP round trip, which must not
@@ -144,6 +166,7 @@ static pthread_mutex_t pos_lock = PTHREAD_MUTEX_INITIALIZER;
 static double  pos_pan = 0, pos_tilt = 0, pos_zoom = 0;
 static int     pos_valid = 0;
 static gint64  pos_ts = 0;
+static unsigned pos_seq = 0;   /* bumps per sample; manual-move detection */
 
 static void ptz_poll_position(void) {
     char *r = ACAP_VAPIX_Get("com/ptz.cgi?query=position&camera=1");
@@ -163,6 +186,7 @@ static void ptz_poll_position(void) {
         pos_pan = p; pos_tilt = t; pos_zoom = z;
         pos_valid = 1;
         pos_ts = g_get_monotonic_time();
+        pos_seq++;
         pthread_mutex_unlock(&pos_lock);
     }
     free(r);
@@ -179,7 +203,8 @@ static void *ptz_sender_main(void *arg) {
              * roughly once a second instead of sleeping until a command. */
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 1;
+            ts.tv_nsec += 500L * 1000 * 1000;   /* ~2 Hz idle position poll */
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
             if (pthread_cond_timedwait(&cmd_cond, &cmd_lock, &ts) == ETIMEDOUT)
                 break;
         }
@@ -258,8 +283,17 @@ static int speed_for_error(double err) {
 
 static void vapix_ptz_spd(const char *params, int spd) {
     if (!cmd_run) return;
+    /* Belt and braces: the tick already stops before steering while a person
+     * has the camera, but nothing may slip a command out underneath them. */
+    if (manual_until_us && g_get_monotonic_time() < manual_until_us) return;
     if (spd < 1)   spd = 1;
     if (spd > 100) spd = 100;
+    /* Our own command history is what makes other people's movement visible:
+     * motion soon after one of these is ours, motion long after is not.
+     * "zoom" covers areazoom, rzoom and the park move. */
+    last_cmd_us = g_get_monotonic_time();
+    last_cmd_spd = spd;
+    if (strstr(params, "zoom")) last_zoom_cmd_us = last_cmd_us;
     /* Appended on the main thread, where reading the settings cJSON is safe.
      * The camera defaults to speed=0 (unset) = full rate: measured ~6.9 deg/s,
      * against ~0.56 deg/s at speed=10. */
@@ -409,6 +443,111 @@ static void set_tracking(int on, const char *label) {
     ACAP_STATUS_SetString("ptz", "target", on && label ? label : "");
 }
 
+static int    det_seq = -1, det_hits = 0;
+static double det_pan = 0, det_tilt = 0, det_zoom = 0;
+
+static void enter_manual(gint64 now_us, const char *why, double hold_s) {
+    if (hold_s <= 0) return;
+    gint64 until = now_us + (gint64)(hold_s * G_USEC_PER_SEC);
+    if (until > manual_until_us) manual_until_us = until;   /* extend, never shorten */
+    snprintf(manual_reason, sizeof(manual_reason), "%s", why);
+    if (!manual_was) {
+        manual_was = 1;
+        /* A steering command may still be sitting in the mailbox; drop it so
+         * it cannot fire after the person has taken over. */
+        pthread_mutex_lock(&cmd_lock);
+        cmd_has = 0;
+        pthread_mutex_unlock(&cmd_lock);
+        syslog(LOG_INFO, "ptz: manual control (%s) — steering held %.0fs", why, hold_s);
+        log_tick("\"event\":\"manual_hold\",\"reason\":\"%s\"", why);
+    }
+}
+
+/* Compare the newest position sample with the previous one. Three tests:
+ *   zoom changed, and we have not zoomed recently       -> a person (we zoom
+ *                                                          rarely and rate-limited)
+ *   pan/tilt moved, and we have not commanded recently  -> a person, but only
+ *                                                          on two samples running,
+ *                                                          so the tail of our own
+ *                                                          slow move cannot trip it
+ * "Recently" stretches at low speeds because our own moves take longer to
+ * finish there. Limitation: while we are actively correcting, our motion
+ * masks theirs until our command window lapses (about a second or two). */
+static void detect_manual(gint64 now_us) {
+    pthread_mutex_lock(&pos_lock);
+    int pv = pos_valid;
+    int seq = (int)pos_seq;
+    double cp = pos_pan, ct = pos_tilt, cz = pos_zoom;
+    pthread_mutex_unlock(&pos_lock);
+    if (!pv || seq == det_seq) return;
+
+    if (det_seq >= 0 && cfg_bool("manualDetect", 1)) {
+        double dpan = ang_cw(det_pan, cp);           /* wrap-safe, this site is at +/-180 */
+        if (dpan > 180.0) dpan -= 360.0;
+        double dtilt = ct - det_tilt, dzoom = cz - det_zoom;
+        int moved_pt = fabs(dpan) > 0.2 || fabs(dtilt) > 0.2;
+        int moved_z  = fabs(dzoom) > 20.0;
+
+        double base  = cfg_num("manualQuietSeconds", 2.5);
+        double scale = (last_cmd_spd > 0 && last_cmd_spd < 20) ? 20.0 / last_cmd_spd : 1.0;
+        gint64 pt_quiet_us = (gint64)(base * scale * G_USEC_PER_SEC);
+        gint64 z_quiet_us  = (gint64)((base * scale + 2.0) * G_USEC_PER_SEC);
+        int pt_ours = now_us - last_cmd_us      <= pt_quiet_us;
+        int z_ours  = now_us - last_zoom_cmd_us <= z_quiet_us;
+
+        double hold_s = cfg_num("manualHoldSeconds", 60);
+        if (moved_z && !z_ours) {
+            enter_manual(now_us, "zoom changed", hold_s);
+            det_hits = 0;
+        } else if (moved_pt && !pt_ours) {
+            if (++det_hits >= 2) enter_manual(now_us, "pan/tilt moved", hold_s);
+        } else {
+            det_hits = 0;
+        }
+    }
+    det_seq = seq;
+    det_pan = cp; det_tilt = ct; det_zoom = cz;
+}
+
+/* POST /local/heavyx/ptzhold?seconds=N  -- hold steering N s (0 = resume now).
+ * GET  /local/heavyx/ptzhold            -- current hold state, side-effect free.
+ * For a VMS button or an Axis event rule that wants a deterministic pause
+ * instead of relying on detection. Runs on the HTTP thread, so it only posts
+ * a request; the tick applies it on the main thread. */
+static void HTTP_ENDPOINT_ptzhold(ACAP_HTTP_Response response,
+                                  const ACAP_HTTP_Request request) {
+    const char *method = ACAP_HTTP_Get_Method(request);
+    if (method && strcmp(method, "POST") == 0) {
+        const char *sec = ACAP_HTTP_Request_Param(request, "seconds");
+        double v = sec ? atof(sec) : 300.0;
+        if (v < 0) v = 0;
+        if (v > 86400) v = 86400;
+        pthread_mutex_lock(&hold_lock);
+        hold_req_pending = 1;
+        hold_req_seconds = v;
+        pthread_mutex_unlock(&hold_lock);
+    } else if (method && strcmp(method, "GET") != 0) {
+        ACAP_HTTP_Respond_Error(response, 405, "GET or POST");
+        return;
+    }
+    cJSON *o = cJSON_CreateObject();
+    pthread_mutex_lock(&hold_lock);
+    cJSON_AddBoolToObject(o, "held", hold_pub_remaining > 0);
+    cJSON_AddNumberToObject(o, "remaining", hold_pub_remaining);
+    cJSON_AddStringToObject(o, "reason", hold_pub_reason);
+    cJSON_AddBoolToObject(o, "requested", hold_req_pending);
+    pthread_mutex_unlock(&hold_lock);
+    ACAP_HTTP_Respond_JSON(response, o);
+    cJSON_Delete(o);   /* Respond_JSON prints but does not take ownership */
+}
+
+static void publish_hold(double remaining, const char *reason) {
+    pthread_mutex_lock(&hold_lock);
+    hold_pub_remaining = remaining;
+    snprintf(hold_pub_reason, sizeof(hold_pub_reason), "%s", reason ? reason : "");
+    pthread_mutex_unlock(&hold_lock);
+}
+
 /* ------------------------------------------------------------------ tick */
 static gboolean ptz_tick(gpointer data) {
     (void)data;
@@ -463,7 +602,56 @@ static gboolean ptz_tick(gpointer data) {
 
     if (!ptz_supported || !cfg_bool("enabled", 0)) {
         set_tracking(0, NULL);
+        det_seq = -1;   /* re-baseline: the head may be moved while we are off */
         return G_SOURCE_CONTINUE;
+    }
+
+    /* ---- manual override: requests first, then detection, then the hold */
+    gint64 now_us = g_get_monotonic_time();
+    {
+        int pend; double secs;
+        pthread_mutex_lock(&hold_lock);
+        pend = hold_req_pending; secs = hold_req_seconds; hold_req_pending = 0;
+        pthread_mutex_unlock(&hold_lock);
+        if (pend) {
+            if (secs <= 0) {
+                manual_until_us = 0;            /* resume now */
+            } else {
+                manual_until_us = 0;            /* an explicit pause sets, not extends */
+                enter_manual(now_us, "paused by request", secs);
+            }
+        }
+    }
+    detect_manual(now_us);
+    if (manual_until_us && now_us < manual_until_us) {
+        double rem = (manual_until_us - now_us) / 1e6;
+        set_tracking(0, NULL);
+        ACAP_STATUS_SetString("ptz", "state", "manual");
+        ACAP_STATUS_SetNumber("ptz", "manualRemaining", rem);
+        ACAP_STATUS_SetString("ptz", "manualReason", manual_reason);
+        ACAP_STATUS_SetString("ptz", "lastCmd", "none (manual hold)");
+        char line[96];
+        snprintf(line, sizeof(line), "HeavyX: MANUAL — resumes in %.0fs", rem);
+        OVERLAY_SetStats(line);
+        publish_hold(rem, manual_reason);
+        return G_SOURCE_CONTINUE;
+    }
+    if (manual_was) {
+        /* Resume from wherever the person left the camera. Treat the target
+         * as just seen, so the loss logic does not immediately widen or park
+         * over a framing someone chose on purpose. */
+        manual_was = 0;
+        manual_until_us = 0;
+        det_seq = -1; det_hits = 0;
+        last_seen = time(NULL);
+        ema_init = 0;
+        zoomout_steps = 0;
+        park_done = 0;
+        ACAP_STATUS_SetNumber("ptz", "manualRemaining", 0);
+        ACAP_STATUS_SetString("ptz", "manualReason", "");
+        publish_hold(0, "");
+        syslog(LOG_INFO, "ptz: manual hold over — steering resumed");
+        log_tick("\"event\":\"manual_resume\"");
     }
 
     /* snapshot freshness */
@@ -802,6 +990,7 @@ int PTZ_Init(cJSON *settings) {
 
     ACAP_EVENTS_Add_Event("tracking", "HeavyX: Tracking", 1);
     ACAP_HTTP_Node("tracking", HTTP_ENDPOINT_tracking);
+    ACAP_HTTP_Node("ptzhold", HTTP_ENDPOINT_ptzhold);
 
     /* Inference runs at ~15 fps while steering used to correct once a second,
      * so 14 of every 15 position updates were thrown away and each correction

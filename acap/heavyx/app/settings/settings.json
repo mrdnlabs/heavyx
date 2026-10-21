@@ -79,7 +79,10 @@
         "zoneMidEdge": 0.25,
         "zoneNearPct": 35,
         "zoneMidPct": 65,
-        "zoneFarPct": 100
+        "zoneFarPct": 100,
+        "manualDetect": true,
+        "manualHoldSeconds": 60,
+        "manualQuietSeconds": 2.5
     },
     "overlay": {
         "enabled": false,
