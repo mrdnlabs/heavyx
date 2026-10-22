@@ -40,6 +40,7 @@ static int lastDetectionsWereEmpty = 0;
 static double last_output_time_ms = 0;
 static double last_sd_output_time_ms = 0;
 static int    sd_any_event_was_active = 0; /* tracks transition: no events → first event */
+static int    sd_night = -1;               /* camera in IR (night) mode; -1 = not yet seen */
 
 // Helper: manage per-label state
 static LabelEventState* find_or_create_label_state(const char* label) {
@@ -87,6 +88,25 @@ static gboolean Output_DeactivateExpired(gpointer user_data) {
     return TRUE;
 }
 
+/* Night = the camera has switched to IR, which makes the picture greyscale.
+ * Mean chroma over a sparse grid separates the two cleanly: IR frames measured
+ * exactly 0, daylight frames never below 13 (2026-10-21 site captures). */
+static int frame_is_ir(const unsigned char* rgb, int w, int h) {
+    long sum = 0, n = 0;
+    for (int y = 0; y < h; y += 16) {
+        const unsigned char* row = rgb + (size_t)y * w * 3;
+        for (int x = 0; x < w; x += 16) {
+            const unsigned char* p = row + x * 3;
+            int mx = p[0], mn = p[0];
+            if (p[1] > mx) mx = p[1]; else if (p[1] < mn) mn = p[1];
+            if (p[2] > mx) mx = p[2]; else if (p[2] < mn) mn = p[2];
+            sum += mx - mn;
+            n++;
+        }
+    }
+    return n > 0 && sum < 2 * n;
+}
+
 /* HeavyX: SD capture for the fine-tuning loop. Writes a clean full frame plus a
  * YOLO label file holding the model's OWN PREDICTIONS (correct them before
  * training).
@@ -94,6 +114,10 @@ static gboolean Output_DeactivateExpired(gpointer user_data) {
  *   idleInterval  seconds between captures when NOTHING is detected (0 = off).
  *                 Idle frames are what let an auditing model find machinery
  *                 HeavyX missed entirely, and double as true-negative samples.
+ *   nightInterval seconds between captures while the camera is in IR mode
+ *                 (0 = no night rule). Parked machines read as an active event
+ *                 all night, so the day interval saved ~2,800 near-identical
+ *                 frames a night; a trickle keeps some IR examples.
  *   maxImages     stop after this many files on disk
  * Lives in its own function because Output() early-returns on empty frames,
  * which is exactly when the idle path needs to run. */
@@ -113,6 +137,7 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
     cJSON* j;
     int interval_sec = (j = cJSON_GetObjectItem(sd_cfg, "interval"))     ? j->valueint : 15;
     int idle_sec     = (j = cJSON_GetObjectItem(sd_cfg, "idleInterval")) ? j->valueint : 0;
+    int night_sec    = (j = cJSON_GetObjectItem(sd_cfg, "nightInterval")) ? j->valueint : 900;
     int max_images   = (j = cJSON_GetObjectItem(sd_cfg, "maxImages"))    ? j->valueint : 20000;
     if (max_images <= 0)
         max_images = 20000;
@@ -123,7 +148,13 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
 
     double now_ts = ACAP_DEVICE_Timestamp();
     int do_capture = 0;
-    if (any_event_active) {
+    if (sd_night == 1 && night_sec > 0) {
+        /* Mode is re-read from each captured frame below, so at dawn the
+         * day intervals resume within one night interval. */
+        if (!any_event_active)
+            sd_any_event_was_active = 0;
+        do_capture = now_ts - last_sd_output_time_ms >= (double)night_sec * 1000.0;
+    } else if (any_event_active) {
         int first_activation = !sd_any_event_was_active;
         do_capture = first_activation ||
                      (now_ts - last_sd_output_time_ms >= (double)interval_sec * 1000.0);
@@ -147,6 +178,20 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
     unsigned char* rgb = Model_CopyFullFrameRGB(&fw, &fh, NULL);
     if (!rgb) {
         Model_RequestFullFrame();
+        return;
+    }
+
+    int night = frame_is_ir(rgb, fw, fh);
+    if (night != sd_night) {
+        if (sd_night != -1)
+            LOG("%s: camera switched to %s mode\n", __func__, night ? "night (IR)" : "day");
+        sd_night = night;
+        ACAP_STATUS_SetBool("sd_capture", "night", night);
+    }
+    /* Dusk: this frame came due on the day interval; hold it to the night one. */
+    if (night && night_sec > 0 &&
+        now_ts - last_sd_output_time_ms < (double)night_sec * 1000.0) {
+        free(rgb);
         return;
     }
 

@@ -272,9 +272,23 @@
                             <option value="3">3 seconds</option>
                             <option value="5">5 seconds</option>
                             <option value="10">10 seconds</option>
+                            <option value="15">15 seconds</option>
                             <option value="30">30 seconds</option>
                             <option value="60">60 seconds</option>
                         </select>
+                    </div>
+                </div>
+                <div class="row mb-3 align-items-center">
+                    <label for="sd_capture_night" class="col-sm-4 col-form-label setting-label">Night Interval</label>
+                    <div class="col-sm-6">
+                        <select class="form-select w-100" id="sd_capture_night">
+                            <option value="0">Same as day</option>
+                            <option value="300">5 minutes</option>
+                            <option value="900">15 minutes</option>
+                            <option value="1800">30 minutes</option>
+                            <option value="3600">1 hour</option>
+                        </select>
+                        <div class="small text-muted mt-1">Used while the camera is in IR (night) mode. Camera now: <span id="sd_night_state">—</span></div>
                     </div>
                 </div>
                 <div class="row mb-3 align-items-center">
@@ -339,7 +353,8 @@ $(document).ready(function() {
             // SD Capture init
             var sdc = App.settings.sd_capture || {};
             $('#sd_capture_enabled').prop('checked', sdc.enabled || false);
-            $('#sd_capture_interval').val(sdc.interval || 2);
+            $('#sd_capture_interval').val(sdc.interval || 15);
+            $('#sd_capture_night').val(sdc.nightInterval !== undefined ? sdc.nightInterval : 900);
             updateSdCount(App.status.sd_capture ? App.status.sd_capture.count : null);
         },
         error: function(response) {
@@ -351,6 +366,8 @@ $(document).ready(function() {
             success: function( data ) {
                 $("#model_status").text("Status: " + data.model.status);
                 updateSdCount(data.sd_capture ? data.sd_capture.count : null);
+                if (data.sd_capture && data.sd_capture.night !== undefined)
+                    $('#sd_night_state').text(data.sd_capture.night ? 'night (IR)' : 'day');
             },
             error(){
                 $("#model_status").text("Status: No response");
@@ -358,13 +375,22 @@ $(document).ready(function() {
         });
     },300);
 
-    $('#sd_capture_enabled').change(function() {
+    // A settings POST replaces the whole sd_capture object, so always send it
+    // complete -- posting only the changed keys wiped idleInterval/maxImages.
+    function postSdCapture(changes) {
+        var sdc = Object.assign({}, App.settings.sd_capture || {}, changes);
+        App.settings.sd_capture = sdc;
         $.ajax({ type: "POST", url: "settings", contentType: 'application/json',
-            data: JSON.stringify({ sd_capture: { enabled: this.checked, interval: parseInt($('#sd_capture_interval').val()) } }) });
+            data: JSON.stringify({ sd_capture: sdc }) });
+    }
+    $('#sd_capture_enabled').change(function() {
+        postSdCapture({ enabled: this.checked });
     });
     $('#sd_capture_interval').change(function() {
-        $.ajax({ type: "POST", url: "settings", contentType: 'application/json',
-            data: JSON.stringify({ sd_capture: { enabled: $('#sd_capture_enabled').is(':checked'), interval: parseInt($(this).val()) } }) });
+        postSdCapture({ interval: parseInt($(this).val()) });
+    });
+    $('#sd_capture_night').change(function() {
+        postSdCapture({ nightInterval: parseInt($(this).val()) });
     });
 
     $('#sd_download_btn').click(function() {
@@ -402,9 +428,10 @@ $(document).ready(function() {
 });
 function updateSdCount(count) {
     if (count === null || count === undefined) { $('#sd_image_count').text('—'); return; }
+    var max = (App && App.settings.sd_capture && App.settings.sd_capture.maxImages) || 20000;
     $('#sd_image_count').text(count);
-    $('#sd_image_warning').toggle(count >= 1800 && count < 2000);
-    $('#sd_image_max').toggle(count >= 2000);
+    $('#sd_image_warning').text('⚠ Approaching limit (max ' + max + ')').toggle(count >= 0.9 * max && count < max);
+    $('#sd_image_max').toggle(count >= max);
 }
 
 function createLabelCheckboxes(labels, ignoreList) {

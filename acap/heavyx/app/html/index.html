@@ -22,6 +22,10 @@ input[type=range]{accent-color:var(--accent);width:100%;margin:0}
 @keyframes hxPulse{0%,100%{opacity:1}50%{opacity:.3}}
 #stage{position:absolute;inset:0;background:#070707}
 #stage media-stream-player{position:absolute;inset:0;width:100%;height:100%}
+/* The player letterboxes/pillarboxes the picture (object-fit: contain), so
+   every overlay lives in this box, which fitVideoRect() keeps on the visible
+   picture. Percentages of the whole window drifted outward toward the edges. */
+#vidrect{position:absolute;inset:0;pointer-events:none}
 .vignette{position:absolute;inset:0;pointer-events:none;
 background:linear-gradient(180deg,rgba(7,7,7,.55),transparent 130px),
 linear-gradient(0deg,rgba(7,7,7,.6),transparent 170px)}
@@ -42,7 +46,7 @@ color:#0a0a0a;font:600 10px 'JetBrains Mono',monospace;letter-spacing:.08em;
 padding:3px 8px;white-space:nowrap}
 .gcorner{position:absolute;width:24px;height:24px;pointer-events:auto;touch-action:none}
 .gcorner div{position:absolute;width:14px;height:14px}
-.aoi-handle{position:absolute;width:28px;height:28px;cursor:move;touch-action:none;z-index:15}
+.aoi-handle{position:absolute;width:28px;height:28px;cursor:move;touch-action:none;z-index:15;pointer-events:auto}
 .aoi-handle div{position:absolute;inset:8px;background:var(--accent);border:2px solid #0a0a0a}
 .drawer{position:absolute;top:0;right:0;bottom:0;width:340px;
 background:rgba(10,10,9,.92);backdrop-filter:blur(9px);
@@ -91,6 +95,7 @@ background:#0a0a0a;transition:left .2s}
 <div id="app">
   <div id="stage"></div>
   <div class="vignette"></div>
+  <div id="vidrect">
   <svg id="zonesvg" viewBox="0 0 100 100" preserveAspectRatio="none"
        style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:block">
     <polygon id="aoiPoly" points="" style="fill:rgba(255,196,0,.04);stroke:rgba(255,196,0,.45);stroke-width:.3;stroke-dasharray:1.6 1"></polygon>
@@ -105,6 +110,7 @@ background:#0a0a0a;transition:left .2s}
   </div>
   <div id="boxes"></div>
   <div id="aoiHandles"></div>
+  </div>
 
   <div id="faultbar" style="display:none;position:absolute;top:0;left:0;right:0;z-index:45;
        background:rgba(28,10,8,.94);border-bottom:1px solid rgba(232,93,77,.5);
@@ -371,6 +377,7 @@ function pctToModel(px, py) {              /* inverse, for AOI editing */
   var m = S.modelCfg || {};
   var mw = m.modelWidth || 640, mh = m.modelHeight || 640;
   var vw = m.videoWidth || mw, vh = m.videoHeight || mh;
+  var sm = m.scaleModeName || "stretch";
   /* Inverse of mapModelToPct -- must undo exactly the same padding, or AOI
      edits land offset from the boxes they are drawn against. */
   if (sm.charAt(0) === "l") {
@@ -593,7 +600,35 @@ function startVideo() {
   el.setAttribute("autoplay", "");
   el.setAttribute("resolution", (m.videoWidth || 856) + "x" + (m.videoHeight || 640));
   $("stage").appendChild(el);
+  fitVideoRect();
 }
+/* Put #vidrect exactly over the visible picture, because box/AOI percentages
+   are percentages of the picture. The player sizes its <video> itself
+   (width:100%, max-height:100%, object-fit:contain) and may stack controls
+   under it, so measure the rendered element rather than assume its layout;
+   inside it, contain centres the picture and bars fill the rest. */
+var vidRectKey = "";
+function fitVideoRect() {
+  var st = $("stage"), s = st.getBoundingClientRect();
+  var m = S.modelCfg || {};
+  var v = st.querySelector("video, canvas");
+  var iw = v ? (v.tagName === "VIDEO" ? v.videoWidth : v.width) : 0;
+  var ih = v ? (v.tagName === "VIDEO" ? v.videoHeight : v.height) : 0;
+  /* Until the stream has frames the <video> is a 300x150-style placeholder
+     with no picture size; measuring it squeezed the overlays into a strip at
+     the top for the first second. Assume the configured stream, centred. */
+  var e = (iw > 0 && ih > 0) ? v.getBoundingClientRect() : s;
+  if (!(iw > 0 && ih > 0)) { iw = m.videoWidth || 16; ih = m.videoHeight || 9; }
+  var ar = iw / ih;
+  var w = Math.min(e.width, e.height * ar), h = Math.min(e.height, e.width / ar);
+  var x = e.left - s.left + (e.width - w) / 2, y = e.top - s.top + (e.height - h) / 2;
+  var key = [x, y, w, h].map(Math.round).join(",");
+  if (key === vidRectKey) return;          /* called every render; touch the DOM only on change */
+  vidRectKey = key;
+  var r = $("vidrect").style;
+  r.left = x + "px"; r.top = y + "px"; r.width = w + "px"; r.height = h + "px";
+}
+window.addEventListener("resize", fitVideoRect);
 
 /* ============ status poll ============ */
 function pollStatus() {
@@ -632,6 +667,7 @@ function pollStatus() {
 
 /* ============ render ============ */
 function render() {
+  fitVideoRect();                          /* the player can re-layout at any time */
   var st = S.status || {};
   var model = st.model || {};
   var overlay = st.overlay || {};
@@ -987,7 +1023,7 @@ document.querySelectorAll(".gcorner").forEach(function (c) {
 });
 stageEl.addEventListener("pointermove", function (e) {
   if (!S.dragging) return;
-  var r = stageEl.getBoundingClientRect();
+  var r = $("vidrect").getBoundingClientRect();   /* same frame the overlays use */
   var px = Math.min(100, Math.max(0, (e.clientX - r.left) / r.width * 100));
   var py = Math.min(100, Math.max(0, (e.clientY - r.top) / r.height * 100));
   if (S.dragging.type === "margin") {

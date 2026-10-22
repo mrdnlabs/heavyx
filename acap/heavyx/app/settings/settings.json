@@ -26,6 +26,7 @@
         "enabled": false,
         "interval": 15,
         "idleInterval": 60,
+        "nightInterval": 900,
         "maxImages": 20000
     },
     "cropping": {
