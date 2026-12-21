@@ -69,7 +69,7 @@ rebuild. Trained via the repo-root `scripts/` pipeline.
   larod need setting up from scratch after an error, never retry in process.
 - Anything registered with `ACAP_Set_Config` belongs to `app` and is freed by
   `ACAP_Cleanup`. Do not free it yourself.
-- `runMode` is `respawn` — the model-upload endpoint restarts by SIGTERM.
+- `runMode` is `respawn` — a model upload restarts through `restart_app()`.
 
 ## Web UI
 
