@@ -31,9 +31,18 @@ CERTS_Status CERTS_Validate_Cert(const char* pem) {
            CERTS_SUCCESS : CERTS_ERROR_INVALID_PEM;
 }
 
+/* PKCS#8 ("BEGIN PRIVATE KEY"), its encrypted form, and the older RSA and EC
+ * formats. OpenSSL 3 writes PKCS#8 unless told otherwise. */
+static int is_private_key(const char* pem) {
+    return strstr(pem, "-----BEGIN PRIVATE KEY-----") ||
+           strstr(pem, "-----BEGIN ENCRYPTED PRIVATE KEY-----") ||
+           strstr(pem, "-----BEGIN RSA PRIVATE KEY-----") ||
+           strstr(pem, "-----BEGIN EC PRIVATE KEY-----");
+}
+
 CERTS_Status CERTS_Validate_Key(const char* pem) {
     if (!pem) return CERTS_ERROR_INVALID_PARAM;
-    return strstr(pem, "-----BEGIN RSA PRIVATE KEY-----") != NULL ? 
+    return is_private_key(pem) ? 
            CERTS_SUCCESS : CERTS_ERROR_INVALID_PEM;
 }
 
@@ -130,8 +139,11 @@ void CERTS_HTTP_Callback(const ACAP_HTTP_Response response, const ACAP_HTTP_Requ
 
     // Handle DELETE request
     if (strcmp(method, "DELETE") == 0) {
-        const char* type = ACAP_HTTP_Request_Param(request, "type");
-        if (!type) {
+        char* param = (char*)ACAP_HTTP_Request_Param(request, "type");
+        char type[8] = "";
+        if (param) snprintf(type, sizeof(type), "%s", param);
+        free(param);
+        if (!type[0]) {
             ACAP_HTTP_Respond_Error(response, 400, "Missing type parameter");
             return;
         }
@@ -246,7 +258,7 @@ void CERTS_HTTP_Callback(const ACAP_HTTP_Response response, const ACAP_HTTP_Requ
         return;
     }
 
-    if (strcmp(type, "key") == 0 && !strstr(pem, "-----BEGIN RSA PRIVATE KEY-----")) {
+    if (strcmp(type, "key") == 0 && !is_private_key(pem)) {
         ACAP_HTTP_Respond_Error(response, 400, "Invalid key data");
         cJSON_Delete(postJson);
         return;
@@ -333,8 +345,8 @@ CERTS_Status CERTS_Init(void) {
 		LOG_TRACE("Loading cert.pem\n");
 		fseek(file , 0 , SEEK_END);
 		long lSize = ftell(file);
-		if( lSize < 9000 ) {
-			buffer = (char*) malloc (sizeof(char)*lSize);
+		if( lSize >= 0 && lSize < 65536 ) {
+			buffer = (char*) calloc (lSize + 1, 1);   /* zero-terminated */
 			if(!buffer) {
 				fclose(file);
 				LOG_WARN("CERT:  Memory allocation error\n");
@@ -343,7 +355,7 @@ CERTS_Status CERTS_Init(void) {
 			rewind(file);
 			length = fread ( buffer, sizeof(char), lSize, file );
 			if( length > 50 ) {
-				if( strstr( buffer, "-----BEGIN CERTIFICATE-----") > 0 ) {
+				if( strstr( buffer, "-----BEGIN CERTIFICATE-----") ) {
 					char filepath[256];
 					sprintf(filepath,"%s%s",ACAP_FILE_AppPath(),"localdata/cert.pem");
 					cJSON_AddStringToObject(CERTS_SETTINGS, "certfile", filepath );
@@ -369,8 +381,8 @@ CERTS_Status CERTS_Init(void) {
 		LOG_TRACE("Loading key.pem\n");
 		fseek(file , 0 , SEEK_END);
 		long lSize = ftell(file);
-		if( lSize < 9000 ) {
-			buffer = (char*) malloc (sizeof(char)*lSize);
+		if( lSize >= 0 && lSize < 65536 ) {
+			buffer = (char*) calloc (lSize + 1, 1);   /* zero-terminated */
 			if(!buffer) {
 				fclose(file);
 				LOG_WARN("CERT:  Memory allocation error\n");
@@ -379,7 +391,7 @@ CERTS_Status CERTS_Init(void) {
 			rewind(file);
 			length = fread ( buffer, sizeof(char), lSize, file );
 			if( length > 50 ) {
-				if( strstr( buffer, "-----BEGIN RSA PRIVATE KEY-----") > 0 ) {
+				if( is_private_key( buffer ) ) {
 					char filepath[256];
 					sprintf(filepath,"%s%s",ACAP_FILE_AppPath(),"localdata/key.pem");
 					cJSON_AddStringToObject(CERTS_SETTINGS, "keyfile", filepath );
@@ -405,8 +417,8 @@ CERTS_Status CERTS_Init(void) {
 		LOG_TRACE("Loading ca.pem\n");
 		fseek(file , 0 , SEEK_END);
 		long lSize = ftell(file);
-		if( lSize < 9000 ) {
-			buffer = (char*) malloc (sizeof(char)*lSize);
+		if( lSize >= 0 && lSize < 65536 ) {
+			buffer = (char*) calloc (lSize + 1, 1);   /* zero-terminated */
 			if(!buffer) {
 				fclose(file);
 				LOG_WARN("Could not load CA file.  Memory allocation\n");
@@ -415,7 +427,7 @@ CERTS_Status CERTS_Init(void) {
 			rewind(file);
 			length = fread ( buffer, sizeof(char), lSize, file );
 			if( length > 50 ) {
-				if( strstr( buffer, "-----BEGIN CERTIFICATE-----") > 0 ) {
+				if( strstr( buffer, "-----BEGIN CERTIFICATE-----") ) {
 					char filepath[256];
 					sprintf(filepath,"%s%s",ACAP_FILE_AppPath(),"localdata/ca.pem");
 					cJSON_AddStringToObject(CERTS_SETTINGS, "cafile", filepath );
@@ -441,8 +453,8 @@ CERTS_Status CERTS_Init(void) {
 	if(file) {
 		fseek(file , 0 , SEEK_END);
 		long lSize = ftell(file);
-		if( lSize < 100 ) {
-			buffer = (char*) malloc (sizeof(char)*lSize);
+		if( lSize >= 0 && lSize < 1024 ) {
+			buffer = (char*) calloc (lSize + 1, 1);   /* zero-terminated */
 			if(!buffer) {
 				fclose(file);
 				LOG_WARN("CERT:  Memory allocation error\n");
@@ -452,7 +464,7 @@ CERTS_Status CERTS_Init(void) {
 			length = fread ( buffer, sizeof(char), lSize, file );
 			if( length > 3 ) {
 				cJSON_AddStringToObject(CERTS_SETTINGS, "password", buffer );
-				ACAP_STATUS_SetBool("certificate","password",0);
+				ACAP_STATUS_SetBool("certificate","password",1);
 			} else {
 				LOG_WARN("CERT: Invalid or currupt file\n");
 			}

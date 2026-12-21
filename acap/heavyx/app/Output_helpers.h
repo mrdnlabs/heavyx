@@ -169,6 +169,9 @@ int  sd_image_count_cached(void);
 void sd_image_count_reset(void);
 int  sd_dropped_count(void);
 
+/** Why the last capture was not saved, or "" while capture works. */
+const char* sd_last_error(void);
+
 #ifdef __cplusplus
 }
 #endif

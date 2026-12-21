@@ -60,6 +60,8 @@ def main():
     ap.add_argument("--keep-class", action="append", default=[],
                     help="never drop this class, whatever its precision")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="overwrite an existing output folder, including corrections made by hand")
     args = ap.parse_args()
 
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -111,6 +113,9 @@ def main():
     src_lbl = os.path.join(batch, "labels")
     out_dir = os.path.join(batch, args.out)
     if not args.dry_run:
+        if os.path.isdir(out_dir) and os.listdir(out_dir) and not args.force:
+            sys.exit(f"{out_dir} already has labels, which may have been corrected by hand. "
+                     "Use --out for another folder, or --force to overwrite them.")
         os.makedirs(out_dir, exist_ok=True)
 
     try:
@@ -122,8 +127,15 @@ def main():
     review = []
     changelog = [("image", "action", "class", "detail")]
 
+    unaudited = 0
     for img in sorted(os.listdir(img_dir)):
         if not img.endswith(".jpg"):
+            continue
+        # The auditor writes a file for every frame it looked at. Without one,
+        # "no rows" means not audited, and an empty label file would teach the
+        # model that the machines in this frame are background.
+        if not os.path.exists(os.path.join(batch, "audit", "labels_suggested", img[:-4] + ".txt")):
+            unaudited += 1
             continue
         with Image.open(os.path.join(img_dir, img)) as im:
             W, H = im.size
@@ -193,6 +205,8 @@ def main():
     print(f"added   {n_add}    ({', '.join(sorted(addable)) or 'none'})")
     print(f"relabel {n_relabel}")
     print(f"frames still wanting human eyes: {len(review)}")
+    if unaudited:
+        print(f"SKIPPED {unaudited} frames the auditor has not seen -- run audit_captures.py on them")
 
     if not args.dry_run:
         with open(os.path.join(batch, "audit", "changelog.csv"), "w", newline="") as f:

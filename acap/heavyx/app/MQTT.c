@@ -17,13 +17,16 @@ typedef struct MQTTPersistence_afterRead MQTTPersistence_afterRead;
 #include <syslog.h>
 #include <glib.h>
 #include <unistd.h>
+#include <stdatomic.h>
 #include "ACAP.h"
 #include "MQTT.h"
 #include "MQTTAsync.h"
 #include "CERTS.h"
 
-#define LOG(fmt, ...) syslog(LOG_INFO, fmt, ##__VA_ARGS__); printf(fmt, ##__VA_ARGS__)
-#define LOG_WARN(fmt, ...) syslog(LOG_WARNING, fmt, ##__VA_ARGS__); printf(fmt, ##__VA_ARGS__)
+/* One statement each: without do/while, "if (failed) LOG_WARN(...)" printed
+ * the failure on every successful publish too. */
+#define LOG(fmt, ...) do { syslog(LOG_INFO, fmt, ##__VA_ARGS__); printf(fmt, ##__VA_ARGS__); } while (0)
+#define LOG_WARN(fmt, ...) do { syslog(LOG_WARNING, fmt, ##__VA_ARGS__); printf(fmt, ##__VA_ARGS__); } while (0)
 //#define LOG_TRACE(fmt, args...)    { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args); }
 #define LOG_TRACE(fmt, args...)    {}
 
@@ -69,6 +72,10 @@ static MQTT_Callback_Connection connectionCallback = NULL;
 static char LastWillTopic[64];
 static char LastWillMessage[512];
 static pthread_mutex_t config_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Kept by the callbacks. Asking the library instead takes its global lock,
+ * which it holds across DNS lookups while reconnecting: with the network down
+ * every frame waited for that, and detection stalled for seconds at a time. */
+static atomic_int online = 0;
 
 // Private function prototypes
 static int MQTT_SetupClient();
@@ -105,8 +112,17 @@ MQTT_Init(MQTT_Callback_Connection stateCallback, MQTT_Callback_Message messageC
     if (!MQTT_SetupClient()) return 0;
     
     CERTS_Init();
+
+    /* Not configured, or disconnected on purpose: stay that way. */
+    cJSON* address = cJSON_GetObjectItem(MQTTSettings, "address");
+    if (!cJSON_IsTrue(cJSON_GetObjectItem(MQTTSettings, "connect")) ||
+        !cJSON_IsString(address) || !address->valuestring[0]) {
+        ACAP_STATUS_SetString("mqtt","status","Disconnected");
+        ACAP_STATUS_SetBool("mqtt","connected",0);
+        return 1;
+    }
+
     connectionCallback(MQTT_CONNECTING);
-	
 	MQTT_Connect();
     return 1;
 }
@@ -308,6 +324,7 @@ int
 MQTT_Disconnect() {
     if (!mqtt_client) return 0;
 
+	online = 0;
 	ACAP_STATUS_SetString("mqtt","status","Disconnection");
 	ACAP_STATUS_SetBool("mqtt","connected",0);
     
@@ -321,7 +338,7 @@ MQTT_Disconnect() {
 int
 MQTT_Publish(const char *topic, const char *payload, int qos, int retained) {
 //    LOG_TRACE("%s:\n",__func__);
-    if (!mqtt_client || !mqtt.isConnected(mqtt_client)) {
+    if (!mqtt_client || !online) {
         return 0;
     }
     
@@ -366,7 +383,7 @@ MQTT_Publish(const char *topic, const char *payload, int qos, int retained) {
 int
 MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
 
-    if (!mqtt_client || !mqtt.isConnected(mqtt_client)) {
+    if (!mqtt_client || !online) {
         return 0;
     }
     
@@ -390,7 +407,7 @@ MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
         if(name_item && name_item->valuestring && strlen(name_item->valuestring)) {
             cJSON_AddStringToObject(publish, "name", name_item->valuestring);
         }
-        if(location_item && location_item->valuestring && strlen(name_item->valuestring)) {
+        if(location_item && location_item->valuestring && strlen(location_item->valuestring)) {
             cJSON_AddStringToObject(publish, "location", location_item->valuestring);
         }
     }
@@ -417,7 +434,7 @@ MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
 int
 MQTT_Publish_Binary(const char *topic, int payloadlen, void *payload, int qos, int retained) {
     
-    if (!mqtt_client || !mqtt.isConnected(mqtt_client)) {
+    if (!mqtt_client || !online) {
         return 0;
     }
     
@@ -559,6 +576,7 @@ MQTT_SetupClient() {
 
 // Callback implementations
 static void connectionLost(void* context, char* cause) {
+	online = 0;
 	ACAP_STATUS_SetString("mqtt","status","Connection lost");
 	ACAP_STATUS_SetBool("mqtt","connected",0);
 	
@@ -592,13 +610,21 @@ deliveryComplete(void* context, MQTTAsync_token token) {
     LOG_TRACE("Message delivery confirmed for token %d\n", token);
 }
 
+/* The broker holds our retained last will, "connected: false", from the moment
+ * the connection drops, so every reconnect has to announce us again. onConnect
+ * only fires for the first connection, onReconnect for all of them. */
+static void announce_online(void) {
+    if (!atomic_exchange(&online, 1))
+        connectionCallback(MQTT_CONNECTED);
+}
+
 static void
 onConnect(void* context, MQTTAsync_successData* response) {
 	ACAP_STATUS_SetString("mqtt","status","Connected");
 	ACAP_STATUS_SetBool("mqtt","connected",1);
 
     LOG_TRACE("%s: Connection established to %s\n",__func__, response ? response->alt.connect.serverURI : "unknown");
-    connectionCallback(MQTT_CONNECTED);
+    announce_online();
 	LOG_TRACE("%s: Exit\n",__func__);
 }
 
@@ -607,13 +633,13 @@ onReconnect(void* context, char* cause) {
     LOG("%s: Reconnected to MQTT broker.  %s\n",__func__, cause?cause:"Unknown");
 	ACAP_STATUS_SetString("mqtt","status","Connected");
 	ACAP_STATUS_SetBool("mqtt","connected",1);
-//    connectionCallback(MQTT_RECONNECTED);
+    announce_online();
 	LOG_TRACE("%s: Exit\n",__func__);
 }
 
 static void
 onDisconnect(void* context, MQTTAsync_successData* response) {
-	LOG_TRACE("%s:\n",__func__);
+	online = 0;
 	ACAP_STATUS_SetString("mqtt","status","Disconnected");
 	ACAP_STATUS_SetBool("mqtt","connected",0);
     connectionCallback(MQTT_DISCONNECTED);
@@ -634,6 +660,7 @@ onConnectFailure(void* context, MQTTAsync_failureData* response) {
     
     LOG_WARN("%s", text);
 
+	online = 0;
 	ACAP_STATUS_SetString("mqtt","status",text);
 	ACAP_STATUS_SetBool("mqtt","connected",0);
     
@@ -680,11 +707,8 @@ MQTT_Cleanup() {
         MQTT_libHandle = NULL;
     }
     
-    // Clean up settings
-    if (MQTTSettings) {
-        cJSON_Delete(MQTTSettings);
-        MQTTSettings = NULL;
-    }
+    // Registered with ACAP_Set_Config, so ACAP_Cleanup frees them
+    MQTTSettings = NULL;
     
     pthread_mutex_unlock(&config_mutex);
     LOG_TRACE("%s: Exit\n", __func__);
@@ -705,7 +729,10 @@ MQTT_Load_Settings() {
     if (saved) {
         cJSON* item = saved->child;
         while(item) {
-            cJSON_ReplaceItemInObject(MQTTSettings, item->string, cJSON_Duplicate(item, 1));
+            cJSON* current = cJSON_GetObjectItem(MQTTSettings, item->string);
+            if (current && (cJSON_IsNull(current) || cJSON_IsBool(current) == cJSON_IsBool(item)) &&
+                (!cJSON_IsString(current) || cJSON_IsString(item)))
+                cJSON_ReplaceItemInObject(MQTTSettings, item->string, cJSON_Duplicate(item, 1));
             item = item->next;
         }
         cJSON_Delete(saved);
@@ -713,116 +740,113 @@ MQTT_Load_Settings() {
     return 1;
 }
 
+/* A request from the web UI, carried out on the main loop: publishing happens
+ * there, using the client and settings that this frees and replaces. */
+typedef struct {
+    int disconnect;
+    cJSON* settings;      /* NULL for disconnect */
+    int code;             /* 200, or an HTTP error */
+    const char* message;
+} MqttRequest;
+
+static void replace_item(cJSON* target, const cJSON* item) {
+    cJSON* current = cJSON_GetObjectItem(target, item->string);
+    if (!current) return;
+    if (cJSON_IsString(current) && !cJSON_IsString(item)) return;
+    cJSON_ReplaceItemInObject(target, item->string, cJSON_Duplicate(item, 1));
+}
+
+static void mqtt_apply(void* data) {
+    MqttRequest* req = data;
+    req->code = 200;
+    pthread_mutex_lock(&config_mutex);
+
+    if (req->disconnect) {
+        if (connectionCallback) connectionCallback(MQTT_DISCONNECTING);
+        cJSON* connect = cJSON_GetObjectItem(MQTTSettings, "connect");
+        if (connect) cJSON_ReplaceItemInObject(MQTTSettings, "connect", cJSON_CreateFalse());
+        ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
+        MQTT_Disconnect();
+        /* Also ends the automatic reconnecting of a client that never got through */
+        if (mqtt_client) mqtt.destroy(&mqtt_client);
+        mqtt_client = NULL;
+        ACAP_STATUS_SetString("mqtt","status","Disconnected");
+        ACAP_STATUS_SetBool("mqtt","connected",0);
+        req->message = "Disconnected";
+        goto done;
+    }
+
+    cJSON* payload = cJSON_GetObjectItem(req->settings, "payload");
+    if (payload) {
+        cJSON* own = cJSON_GetObjectItem(MQTTSettings, "payload");
+        for (cJSON* item = payload->child; own && item; item = item->next)
+            replace_item(own, item);
+        ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
+        req->message = "Payload updated";
+        goto done;
+    }
+
+    /* Always a fresh client: TLS, credentials and address are fixed when it is
+     * created, and its callback thread must be gone before settings change. */
+    if (mqtt_client) {
+        MQTT_Disconnect();
+        mqtt.destroy(&mqtt_client);
+        mqtt_client = NULL;
+    }
+    for (cJSON* item = req->settings->child; item; item = item->next)
+        replace_item(MQTTSettings, item);
+    if (!ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings)) {
+        req->code = 500;
+        req->message = "Failed to save settings";
+    } else if (!MQTT_libHandle || !MQTT_SetupClient()) {
+        req->code = 500;
+        req->message = "Reinitialization failed";
+    } else if (!MQTT_Connect()) {
+        req->code = 500;
+        req->message = "Error initializing connection";
+    } else {
+        req->message = "Connecting";
+    }
+
+done:
+    pthread_mutex_unlock(&config_mutex);
+}
+
 static void
 MQTT_HTTP_callback(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request)
 {
-    pthread_mutex_lock(&config_mutex); // Lock configuration mutex
-    
-    // 1. Handle initial state checks
+    char* action = (char*)ACAP_HTTP_Request_Param(request, "action");
+    char* json = (char*)ACAP_HTTP_Request_Param(request, "json");
+    MqttRequest req = {0};
+    req.disconnect = action && strcmp(action, "disconnect") == 0;
+    int change = req.disconnect || json;
+    if (!req.disconnect && json)
+        req.settings = cJSON_Parse(json);
+    free(action);
+    free(json);
+
+    if (!change) {
+        pthread_mutex_lock(&config_mutex);
+        if (MQTTSettings)
+            ACAP_HTTP_Respond_JSON(response, MQTTSettings);
+        else
+            ACAP_HTTP_Respond_Error(response, 500, "MQTT not initialized");
+        pthread_mutex_unlock(&config_mutex);
+        return;
+    }
+    if (!req.disconnect && !cJSON_IsObject(req.settings)) {
+        ACAP_HTTP_Respond_Error(response, 400, "Invalid JSON");
+        cJSON_Delete(req.settings);
+        return;
+    }
     if (!MQTTSettings) {
         ACAP_HTTP_Respond_Error(response, 500, "MQTT not initialized");
-        LOG_WARN("MQTT settings not initialized");
-        pthread_mutex_unlock(&config_mutex);
-        return;
+    } else if (!ACAP_Run_On_Main(mqtt_apply, &req)) {
+        ACAP_HTTP_Respond_Error(response, 503, "The app is still starting. Try again shortly.");
+    } else if (req.code == 200) {
+        ACAP_HTTP_Respond_Text(response, req.message);
+    } else {
+        ACAP_HTTP_Respond_Error(response, req.code, req.message);
     }
-
-    const char* action = ACAP_HTTP_Request_Param(request, "action");
-    const char* json = ACAP_HTTP_Request_Param(request, "json");
-    int full_reinit_required = 0;
-
-    if (action && strcmp(action, "disconnect") == 0) {
-        if (connectionCallback) connectionCallback(MQTT_DISCONNECTING);
-        
-        if (MQTT_Disconnect()) {
-            cJSON_GetObjectItem(MQTTSettings, "connect")->type = cJSON_False;
-            ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
-            ACAP_HTTP_Respond_Text(response, "Disconnected");
-        } else {
-            ACAP_HTTP_Respond_Error(response, 500, "Disconnect failed");
-        }
-        pthread_mutex_unlock(&config_mutex);
-        return;
-    }
-
-    if (!json) {
-        ACAP_HTTP_Respond_JSON(response, MQTTSettings);
-        pthread_mutex_unlock(&config_mutex);
-        return;
-    }
-
-    cJSON *new_settings = cJSON_Parse(json);
-    if (!new_settings) {
-        ACAP_HTTP_Respond_Error(response, 400, "Invalid JSON");
-        pthread_mutex_unlock(&config_mutex);
-        return;
-    }
-
-    cJSON *payload = cJSON_GetObjectItem(new_settings, "payload");
-    if (payload) {
-        cJSON *mqtt_payload = cJSON_GetObjectItem(MQTTSettings, "payload");
-        if (!mqtt_payload) {
-            mqtt_payload = cJSON_CreateObject();
-            cJSON_AddItemToObject(MQTTSettings, "payload", mqtt_payload);
-        }
-        
-        cJSON *item = payload->child;
-        while (item) {
-            cJSON_ReplaceItemInObject(mqtt_payload, item->string, cJSON_Duplicate(item, 1));
-            item = item->next;
-        }
-        
-        ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
-        ACAP_HTTP_Respond_Text(response, "Payload updated");
-        cJSON_Delete(new_settings);
-        pthread_mutex_unlock(&config_mutex);
-        return;
-    }
-
-    cJSON *item = new_settings->child;
-    while (item) {
-        const char *key = item->string;
-        cJSON *existing = cJSON_GetObjectItem(MQTTSettings, key);
-        
-        if (existing) {
-            // Check if parameter requires reinitialization
-            if (strcmp(key, "address") == 0 || strcmp(key, "port") == 0 || 
-                strcmp(key, "user") == 0 || strcmp(key, "password") == 0) {
-                full_reinit_required = 1;
-            }
-            cJSON_ReplaceItemInObject(MQTTSettings, key, cJSON_Duplicate(item, 1));
-        }
-        item = item->next;
-    }
-
-    if (!ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings)) {
-        ACAP_HTTP_Respond_Error(response, 500, "Failed to save settings");
-        cJSON_Delete(new_settings);
-        pthread_mutex_unlock(&config_mutex);
-        return;
-    }
-
-    if (full_reinit_required) {
-        LOG_TRACE("%s Performing full MQTT reinitialization\n",__func__);
-        
-        if (mqtt_client) {
-            MQTT_Disconnect();
-            mqtt.destroy(&mqtt_client);
-            mqtt_client = NULL;
-        }
-
-        if (!MQTT_SetupClient() ) {
-            ACAP_HTTP_Respond_Error(response, 500, "Reinitialization failed");
-            pthread_mutex_unlock(&config_mutex);
-            return;
-        }
-    }
-
-	if( MQTT_Connect() ) {
-		ACAP_HTTP_Respond_Text(response, "Connecting");
-	} else {
-		ACAP_HTTP_Respond_Error(response, 500, "Error initializing connection");
-	}
-    
-    cJSON_Delete(new_settings);
-    pthread_mutex_unlock(&config_mutex); // Release configuration mutex
+    cJSON_Delete(req.settings);
 }

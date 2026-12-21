@@ -21,6 +21,7 @@
 #include "cJSON.h"
 #include "Output.h"
 #include "Output_helpers.h"
+#include "Output_http.h"
 #include "MQTT.h"
 #include "OVERLAY.h"
 #include "PTZ.h"
@@ -135,24 +136,35 @@ static int label_is_active(cJSON* settingsObj, const char* label) {
 	return 1;
 }
 
-static int write_binary_file(const char* path, const unsigned char* data, size_t length) {
-	if (!path || !data || length == 0)
-		return 0;
+static GMainLoop *main_loop = NULL;
+static int exit_code = 0;
 
-	FILE* fp = ACAP_FILE_Open(path, "wb");
-	if (!fp)
-		return 0;
-
-	size_t written = fwrite((void*)data, 1, length, fp);
-	fclose(fp);
-	return written == length;
+/* Leaves through the normal shutdown path, so overlays and larod are released,
+ * and lets runMode "respawn" start the app again. Used where only a fresh
+ * process helps: VDO and larod need setting up from scratch after an error. */
+static void restart_app(const char* reason) {
+	LOG_WARN("Restarting the app: %s\n", reason);
+	exit_code = 1;
+	if (main_loop)
+		g_main_loop_quit(main_loop);
 }
 
 static gboolean restart_acap_cb(gpointer user_data) {
-	(void)user_data;
-	LOG("Restart requested from model endpoint\n");
-	raise(SIGTERM);
+	restart_app((const char*)user_data);
 	return G_SOURCE_REMOVE;
+}
+
+static int obj_int(cJSON* object, const char* name, int fallback) {
+	cJSON* item = object ? cJSON_GetObjectItem(object, name) : NULL;
+	return item && cJSON_IsNumber(item) ? item->valueint : fallback;
+}
+
+/* Runs on the main loop, see ACAP_Run_On_Main */
+static void set_model_description(void* text) {
+	if (cJSON_GetObjectItem(settings, "modelDescription"))
+		cJSON_ReplaceItemInObject(settings, "modelDescription", cJSON_CreateString(text));
+	else
+		cJSON_AddStringToObject(settings, "modelDescription", text);
 }
 
 static void migrate_legacy_regions_to_polygons(cJSON* settingsObj) {
@@ -267,31 +279,37 @@ static void HTTP_ENDPOINT_model(const ACAP_HTTP_Response response, const ACAP_HT
 		}
 
 		int restartNeeded = 0;
-		cJSON* description = cJSON_GetObjectItem(payload, "description");
-		if (description && cJSON_IsString(description)) {
-			cJSON* value = cJSON_CreateString(description->valuestring ? description->valuestring : "");
-			if (cJSON_GetObjectItem(settings, "modelDescription"))
-				cJSON_ReplaceItemInObject(settings, "modelDescription", value);
-			else
-				cJSON_AddItemToObject(settings, "modelDescription", value);
+
+		/* An uploaded model wins over the built-in one for good, including
+		 * over a newer one that arrives with an app update. This undoes it. */
+		if (cJSON_IsTrue(cJSON_GetObjectItem(payload, "restore_builtin"))) {
+			if (ACAP_FILE_Exists("localdata/model.tflite"))
+				restartNeeded |= ACAP_FILE_Delete("localdata/model.tflite");
+			if (ACAP_FILE_Exists("localdata/labels.txt"))
+				restartNeeded |= ACAP_FILE_Delete("localdata/labels.txt");
 		}
 
 		cJSON* tfliteB64 = cJSON_GetObjectItem(payload, "tflite_b64");
-		if (tfliteB64 && cJSON_IsString(tfliteB64) && tfliteB64->valuestring && strlen(tfliteB64->valuestring) > 0) {
+		cJSON* labelsContent = cJSON_GetObjectItem(payload, "labels_content");
+		if (tfliteB64 && cJSON_IsString(tfliteB64) && tfliteB64->valuestring && tfliteB64->valuestring[0]) {
 			gsize modelLength = 0;
 			guchar* modelData = g_base64_decode(tfliteB64->valuestring, &modelLength);
-			if (!modelData || modelLength == 0 || !write_binary_file("localdata/model.tflite", modelData, modelLength)) {
-				if (modelData)
-					g_free(modelData);
+			/* Every .tflite file carries "TFL3" at byte 4 */
+			int valid = modelData && modelLength > 8 && memcmp(modelData + 4, "TFL3", 4) == 0;
+			int saved = valid && ACAP_FILE_WriteBinary("localdata/model.tflite", modelData, modelLength);
+			g_free(modelData);
+			if (!saved) {
 				cJSON_Delete(payload);
-				ACAP_HTTP_Respond_Error(response, 500, "Failed to write uploaded TFLite model");
+				if (valid) {
+					ACAP_HTTP_Respond_Error(response, 500, "Failed to write uploaded TFLite model");
+				} else {
+					ACAP_HTTP_Respond_Error(response, 400, "The uploaded file is not a TFLite model");
+				}
 				return;
 			}
-			g_free(modelData);
 			restartNeeded = 1;
 		}
 
-		cJSON* labelsContent = cJSON_GetObjectItem(payload, "labels_content");
 		if (labelsContent && cJSON_IsString(labelsContent) && labelsContent->valuestring) {
 			if (!ACAP_FILE_WriteData("localdata/labels.txt", labelsContent->valuestring)) {
 				cJSON_Delete(payload);
@@ -301,12 +319,15 @@ static void HTTP_ENDPOINT_model(const ACAP_HTTP_Response response, const ACAP_HT
 			restartNeeded = 1;
 		}
 
-		ACAP_FILE_Write("localdata/settings.json", settings);
+		cJSON* description = cJSON_GetObjectItem(payload, "description");
+		if (description && cJSON_IsString(description) && description->valuestring &&
+			ACAP_Run_On_Main(set_model_description, description->valuestring))
+			ACAP_FILE_Write("localdata/settings.json", settings);
 		cJSON_Delete(payload);
 
 		if (restartNeeded && !restartPending) {
 			restartPending = 1;
-			g_timeout_add(800, restart_acap_cb, NULL);
+			g_timeout_add(800, restart_acap_cb, "model changed");
 		}
 
 		ACAP_HTTP_Respond_Text(response, restartNeeded ? "Model update accepted. Restarting ACAP." : "Model settings saved.");
@@ -395,6 +416,29 @@ ImageProcessRetryLater(void) {
 	return G_SOURCE_REMOVE;
 }
 
+/* A frame could not be captured or processed. One-off errors are normal and
+ * pass on their own; when nothing has worked for this long the stream or the
+ * larod session is dead and will not come back by itself. */
+#define RESTART_AFTER_SECONDS 30
+static gint64 failing_since = 0;
+
+static gboolean
+ImageProcessFailed(const char* status, const char* error) {
+	gint64 now = g_get_monotonic_time();
+	if (!failing_since) {
+		failing_since = now;
+		LOG_WARN("%s: %s\n", status, error);
+	}
+	ACAP_STATUS_SetString("model","status", status);
+	ACAP_STATUS_SetString("model","error", error);
+	ACAP_STATUS_SetBool("model","state", 0);
+	if (now - failing_since >= (gint64)RESTART_AFTER_SECONDS * G_USEC_PER_SEC) {
+		restart_app(error);
+		return G_SOURCE_REMOVE;
+	}
+	return ImageProcessRetryLater();
+}
+
 gboolean
 ImageProcess(gpointer data) {
 	LOG_TRACE("<%s\n",__func__);
@@ -409,19 +453,22 @@ ImageProcess(gpointer data) {
 	LOG_TRACE("%s: Capture\n",__func__);
 	VdoBuffer* buffer = Video_Capture_YUV();	
 	
-	if( !buffer ) {
-		ACAP_STATUS_SetString("model","status","Image capture failed");
-		ACAP_STATUS_SetString("model","error","Unable to capture video frames from camera");
-		ACAP_STATUS_SetBool("model","state", 0);
-		LOG_WARN("Image capture failed\n");
-		return ImageProcessRetryLater();
-	}
+	if( !buffer )
+		return ImageProcessFailed("Image capture failed", "Unable to capture video frames from camera");
 
 	LOG_TRACE("%s: Image\n",__func__);
     gettimeofday(&startTs, NULL);
 	cJSON* detections = Model_Inference(buffer);
     gettimeofday(&endTs, NULL);
 	LOG_TRACE("%s: Done\n",__func__);
+
+	if( !detections )
+		return ImageProcessFailed("Inference failed", "The model could not process a frame");
+	if( failing_since ) {
+		LOG("Detection is running again\n");
+		failing_since = 0;
+		ACAP_STATUS_SetBool("model","state", 1);
+	}
 
 	unsigned int inferenceTime = (unsigned int)(((endTs.tv_sec - startTs.tv_sec) * 1000) + ((endTs.tv_usec - startTs.tv_usec) / 1000));
 	inferenceCounter++;
@@ -443,28 +490,14 @@ ImageProcess(gpointer data) {
 
 	// AOI and Size are in pixel space relative to model dimensions
 	cJSON* aoi = cJSON_GetObjectItem(settings,"aoi");
-	if(!aoi) {
-		ACAP_STATUS_SetString("model","status","Configuration error");
-		ACAP_STATUS_SetString("model","error","Missing AOI settings");
-		ACAP_STATUS_SetBool("model","state", 0);
-		LOG_WARN("No aoi settings\n");
-		return ImageProcessRetryLater();
-	}
-	unsigned int x1 = cJSON_GetObjectItem(aoi,"x1")?cJSON_GetObjectItem(aoi,"x1")->valueint:100;
-	unsigned int y1 = cJSON_GetObjectItem(aoi,"y1")?cJSON_GetObjectItem(aoi,"y1")->valueint:100;
-	unsigned int x2 = cJSON_GetObjectItem(aoi,"x2")?cJSON_GetObjectItem(aoi,"x2")->valueint:900;
-	unsigned int y2 = cJSON_GetObjectItem(aoi,"y2")?cJSON_GetObjectItem(aoi,"y2")->valueint:900;
+	unsigned int x1 = obj_int(aoi, "x1", 0);
+	unsigned int y1 = obj_int(aoi, "y1", 0);
+	unsigned int x2 = obj_int(aoi, "x2", modelWidth);
+	unsigned int y2 = obj_int(aoi, "y2", modelHeight);
 
 	cJSON* size = cJSON_GetObjectItem(settings,"size");
-	if(!size) {
-		ACAP_STATUS_SetString("model","status","Configuration error");
-		ACAP_STATUS_SetString("model","error","Missing size filter settings");
-		ACAP_STATUS_SetBool("model","state", 0);
-		LOG_WARN("No size settings\n");
-		return ImageProcessRetryLater();
-	}
-	unsigned int minWidth = cJSON_GetObjectItem(size,"x2")->valueint - cJSON_GetObjectItem(size,"x1")->valueint;
-	unsigned int minHeight = cJSON_GetObjectItem(size,"y2")->valueint - cJSON_GetObjectItem(size,"y1")->valueint;
+	unsigned int minWidth = obj_int(size, "x2", 0) - obj_int(size, "x1", 0);
+	unsigned int minHeight = obj_int(size, "y2", 0) - obj_int(size, "y1", 0);
 
 	if ((int)minWidth < 0)
 		minWidth = (unsigned int)(-(int)minWidth);
@@ -594,12 +627,14 @@ static int sd_download_write(void* ctx, const void* buf, size_t len) {
  * No sd_busy here: captures carry on (the name list is a snapshot), and
  * sd_clear cannot interleave because FastCGI requests run one at a time. */
 static void HTTP_ENDPOINT_sd_download(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request) {
-    const char* after = ACAP_HTTP_Request_Param(request, "after");
-    const char* count_s = ACAP_HTTP_Request_Param(request, "count");
+    char* after = (char*)ACAP_HTTP_Request_Param(request, "after");
+    char* count_s = (char*)ACAP_HTTP_Request_Param(request, "count");
     int count = count_s ? atoi(count_s) : 0;
+    free(count_s);
 
     int total = 0, remaining = 0;
     sd_tar_plan* plan = sd_tar_plan_create(after, count, &total, &remaining);
+    free(after);
     if (!plan) {
         ACAP_HTTP_Respond_Error(response, 500, "Out of memory");
         return;
@@ -621,23 +656,30 @@ static void HTTP_ENDPOINT_sd_download(const ACAP_HTTP_Response response, const A
 }
 
 static void HTTP_ENDPOINT_sd_clear(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request) {
-    (void)request;
+    const char* method = ACAP_HTTP_Get_Method(request);
+    if (!method || strcmp(method, "POST") != 0) {
+        /* It deletes everything: a link or an image tag must not trigger it */
+        ACAP_HTTP_Respond_Error(response, 405, "Use POST");
+        return;
+    }
     if (sd_is_busy()) {
         ACAP_HTTP_Respond_Error(response, 503, "SD capture busy, try again later");
         return;
     }
     sd_set_busy(1);
-    sd_clear_directories();
+    int cleared = sd_clear_directories();
     sd_image_count_reset();   /* writer keeps the count incrementally now */
-    ACAP_STATUS_SetNumber("sd_capture", "count", 0);
+    ACAP_STATUS_SetNumber("sd_capture", "count", sd_image_count_cached());
     sd_set_busy(0);
+    if (!cleared) {
+        ACAP_HTTP_Respond_Error(response, 500, "Some captures could not be deleted");
+        return;
+    }
     cJSON* ok = cJSON_CreateObject();
     cJSON_AddBoolToObject(ok, "ok", 1);
     ACAP_HTTP_Respond_JSON(response, ok);
     cJSON_Delete(ok);
 }
-
-static GMainLoop *main_loop = NULL;
 
 static gboolean
 signal_handler(gpointer user_data) {
@@ -667,7 +709,7 @@ void Main_MQTT_Status(int state) {
             break;
         case MQTT_CONNECTED:
             LOG("%s: Connected\n", __func__);
-            sprintf(topic, "connect/%s", ACAP_DEVICE_Prop("serial"));
+            snprintf(topic, sizeof(topic), "connect/%s", ACAP_DEVICE_Prop("serial"));
             message = cJSON_CreateObject();
             cJSON_AddTrueToObject(message, "connected");
             cJSON_AddStringToObject(message, "address", ACAP_DEVICE_Prop("IPv4"));
@@ -675,7 +717,7 @@ void Main_MQTT_Status(int state) {
             cJSON_Delete(message);
             break;
         case MQTT_DISCONNECTING:
-            sprintf(topic, "connect/%s", ACAP_DEVICE_Prop("serial"));
+            snprintf(topic, sizeof(topic), "connect/%s", ACAP_DEVICE_Prop("serial"));
             message = cJSON_CreateObject();
             cJSON_AddFalseToObject(message, "connected");
             cJSON_AddStringToObject(message, "address", ACAP_DEVICE_Prop("IPv4"));
@@ -728,6 +770,7 @@ MAIN_STATUS_Timer() {
 
 int main(void) {
 	setbuf(stdout, NULL);
+	OVERLAY_Env(APP_PACKAGE);   /* before any other thread exists */
 	unsigned int videoWidth = 800;
 	unsigned int videoHeight = 600;
 
@@ -767,13 +810,16 @@ int main(void) {
 		if( Video_Start_YUV( videoWidth, videoHeight ) ) {
 			LOG("Video %ux%u started\n",videoWidth,videoHeight);
 		} else {
+			/* ImageProcess restarts the app if no frame arrives */
 			LOG_WARN("Video stream for image capture failed\n");
 		}
 		g_idle_add(ImageProcess, NULL);
 	} else {
-		LOG_WARN("Model setup failed\n");
+		/* Usually the camera is still booting and larod or the web server is
+		 * not ready yet. Stay up long enough for the web UI to show why. */
+		LOG_WARN("Model setup failed - trying again in 60 s\n");
+		g_timeout_add_seconds(60, restart_acap_cb, "model setup failed");
 	}
-	ACAP_Set_Config("model",model);
 	ACAP_HTTP_Node("model", HTTP_ENDPOINT_model);
 	ACAP_HTTP_Node("sd_download", HTTP_ENDPOINT_sd_download);
 	ACAP_HTTP_Node("sd_clear", HTTP_ENDPOINT_sd_clear);
@@ -808,11 +854,11 @@ int main(void) {
 	sd_writer_stop();   /* flush any capture still queued before teardown */
 	PTZ_Cleanup();
 	OVERLAY_Cleanup();
+	output_http_stop();
 	MQTT_Cleanup();
+	Model_Cleanup();   /* reports to the status tree, so before ACAP_Cleanup */
     ACAP_Cleanup();
-	Model_Cleanup();
     closelog();
 
-	
-    return 0;
+    return exit_code;
 }

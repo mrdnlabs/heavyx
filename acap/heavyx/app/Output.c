@@ -28,17 +28,16 @@
 typedef struct {
     char name[64];
     int state; // 0=LOW, 1=HIGH
-    int rolling[MAX_ROLLING];
-    int rolling_head;
-    int rolling_count;
+    int seen;                  // present in the frame being processed
+    int rolling[MAX_ROLLING];  // 1 = seen, for each of the last frames
+    int rolling_head;          // newest entry
     double last_detect_time;
 } LabelEventState;
 
 static LabelEventState eventsCache[MAX_LABELS];
 static int eventsCache_len = 0;
-static int lastDetectionsWereEmpty = 0;
 static double last_output_time_ms = 0;
-static double last_sd_output_time_ms = 0;
+static double last_sd_output_time_ms = -1e12;
 static int    sd_any_event_was_active = 0; /* tracks transition: no events → first event */
 static int    sd_night = -1;               /* camera in IR (night) mode; -1 = not yet seen */
 
@@ -51,8 +50,8 @@ static LabelEventState* find_or_create_label_state(const char* label) {
         strncpy(eventsCache[eventsCache_len].name, label, 63);
         eventsCache[eventsCache_len].name[63] = 0;
         eventsCache[eventsCache_len].state = 0;
+        eventsCache[eventsCache_len].seen = 0;
         eventsCache[eventsCache_len].rolling_head = 0;
-        eventsCache[eventsCache_len].rolling_count = 0;
         memset(eventsCache[eventsCache_len].rolling, 0, sizeof(eventsCache[eventsCache_len].rolling));
         eventsCache[eventsCache_len].last_detect_time = 0;
         return &eventsCache[eventsCache_len++];
@@ -60,29 +59,111 @@ static LabelEventState* find_or_create_label_state(const char* label) {
     return NULL;
 }
 
+/* For measuring intervals. The wall clock jumps when NTP first syncs, which
+ * held events high or paused capture until it caught up again. */
+static double mono_ms(void) {
+    return g_get_monotonic_time() / 1000.0;
+}
+
+/* Raises or clears a label's camera event and publishes the MQTT counterpart.
+ * Event names cannot contain spaces, so Output_init declares "dump_truck" for
+ * "dump truck"; firing the plain label found no such event, and 7 of the 12
+ * classes never reached the camera's event system. */
+static void fire_label_event(const char* label, int state, const cJSON* detection) {
+    char id[64], topic[256];
+    snprintf(id, sizeof(id), "%s", label);
+    replace_spaces(id);
+    ACAP_EVENTS_Fire_State(id, state);
+
+    cJSON* payload = detection ? cJSON_Duplicate(detection, 1) : cJSON_CreateObject();
+    if (!payload) return;
+    if (!detection) {
+        cJSON_AddStringToObject(payload, "label", label);
+        cJSON_AddNumberToObject(payload, "timestamp", ACAP_DEVICE_Timestamp());
+    }
+    cJSON_AddBoolToObject(payload, "state", state);
+    snprintf(topic, sizeof(topic), "event/%s/%s/%s", ACAP_DEVICE_Prop("serial"), label,
+             state ? "true" : "false");
+    MQTT_Publish_JSON(topic, payload, 0, 0);
+    cJSON_Delete(payload);
+}
+
+/* Runs once per frame, empty frames included. In "accuracy" mode a label has
+ * to be seen in 3 frames within about a second before its event goes high.
+ *
+ * This used to run only on frames with a detection and once per detection, so
+ * misses were never counted: single-frame blips minutes apart added up to an
+ * event, and three trucks in one frame counted as three frames. */
+static void update_events(const cJSON* detections, const cJSON* settings) {
+    double now = mono_ms();
+    cJSON* item = cJSON_GetObjectItem(settings, "prioritize");
+    int fast = item && cJSON_IsString(item) && strcmp(item->valuestring, "speed") == 0;
+
+    int window_ms = 1000, needed = 3;
+    cJSON* logic = cJSON_GetObjectItem(settings, "eventLogic");
+    if (logic) {
+        if ((item = cJSON_GetObjectItem(logic, "frames"))) needed = item->valueint;
+        if ((item = cJSON_GetObjectItem(logic, "window"))) window_ms = item->valueint;
+    }
+    /* Time per frame, not per inference: other work happens in between */
+    static double last_frame = 0, frame_ms = 0;
+    if (last_frame > 0) {
+        double dt = now - last_frame;
+        frame_ms = frame_ms > 0 ? frame_ms * 0.9 + dt * 0.1 : dt;
+    }
+    last_frame = now;
+    int window = frame_ms > 0 ? (int)(window_ms / frame_ms + 0.5) : MAX_ROLLING;
+    if (window > MAX_ROLLING) window = MAX_ROLLING;
+    if (window < 2) window = 2;
+    if (needed > window) needed = window;
+    if (needed < 1) needed = 1;
+
+    for (int i = 0; i < eventsCache_len; ++i)
+        eventsCache[i].seen = 0;
+
+    for (const cJSON* d = detections ? detections->child : NULL; d; d = d->next) {
+        cJSON* label = cJSON_GetObjectItem(d, "label");
+        if (!label || !cJSON_IsString(label)) continue;
+        LabelEventState* evt = find_or_create_label_state(label->valuestring);
+        if (evt) evt->seen = 1;
+    }
+
+    for (int i = 0; i < eventsCache_len; ++i) {
+        LabelEventState* evt = &eventsCache[i];
+        evt->rolling_head = (evt->rolling_head + 1) % MAX_ROLLING;
+        evt->rolling[evt->rolling_head] = evt->seen;
+        if (!evt->seen) continue;
+        evt->last_detect_time = now;
+        if (evt->state) continue;
+
+        int sum = 0;
+        for (int k = 0; k < window; ++k)
+            sum += evt->rolling[(evt->rolling_head - k + MAX_ROLLING) % MAX_ROLLING];
+        if (!fast && sum < needed) continue;
+
+        evt->state = 1;
+        const cJSON* first = NULL;
+        for (const cJSON* d = detections->child; d && !first; d = d->next) {
+            cJSON* label = cJSON_GetObjectItem(d, "label");
+            if (label && cJSON_IsString(label) && strcmp(label->valuestring, evt->name) == 0)
+                first = d;
+        }
+        fire_label_event(evt->name, 1, first);
+    }
+}
+
 static gboolean Output_DeactivateExpired(gpointer user_data) {
-    double now = ACAP_DEVICE_Timestamp();
+    double now = mono_ms();
     cJSON* settings = ACAP_Get_Config("settings");
     if(!settings)
         return TRUE;
     double minEventDuration = cJSON_GetObjectItem(settings,"minEventDuration")?cJSON_GetObjectItem(settings,"minEventDuration")->valuedouble:3000;
 
-    char topic[256];
     for (int i = 0; i < eventsCache_len; ++i) {
-        if (eventsCache[i].state == 1) {
-            // Use the last_detect_time set by Output() on detection
-            if ((now - eventsCache[i].last_detect_time) > minEventDuration) {
-                eventsCache[i].state = 0;
-                ACAP_EVENTS_Fire_State(eventsCache[i].name, 0);
-                snprintf(topic, sizeof(topic), "event/%s/%s/false", ACAP_DEVICE_Prop("serial"), eventsCache[i].name);
-                cJSON* statePayload = cJSON_CreateObject();
-                cJSON_AddStringToObject(statePayload, "label", eventsCache[i].name);
-                cJSON_AddFalseToObject(statePayload, "state");
-                cJSON_AddNumberToObject(statePayload, "timestamp", ACAP_DEVICE_Timestamp());
-                MQTT_Publish_JSON(topic, statePayload, 0, 0);
-                cJSON_Delete(statePayload);
-                LOG_TRACE("%s: Label %s set to LOW\n", __func__, eventsCache[i].name);
-            }
+        if (eventsCache[i].state == 1 &&
+            (now - eventsCache[i].last_detect_time) > minEventDuration) {
+            eventsCache[i].state = 0;
+            fire_label_event(eventsCache[i].name, 0, NULL);
         }
     }
     return TRUE;
@@ -128,7 +209,7 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
     cJSON* sd_cfg = cJSON_GetObjectItem(settings, "sd_capture");
     if (!sd_cfg || !cJSON_IsTrue(cJSON_GetObjectItem(sd_cfg, "enabled"))) {
         sd_any_event_was_active = 0;
-        last_sd_output_time_ms  = 0;
+        last_sd_output_time_ms  = -1e12;   /* long ago: capture at once when enabled */
         return;
     }
     if (sd_is_busy())
@@ -146,7 +227,7 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
     for (int i = 0; i < eventsCache_len; ++i)
         if (eventsCache[i].state == 1) { any_event_active = 1; break; }
 
-    double now_ts = ACAP_DEVICE_Timestamp();
+    double now_ts = mono_ms();
     int do_capture = 0;
     if (sd_night == 1 && night_sec > 0) {
         /* Mode is re-read from each captured frame below, so at dawn the
@@ -211,7 +292,7 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
         sd_any_event_was_active = 1;
 
     /* Hands off ownership of rgb and labels either way -- see the header. */
-    sd_enqueue_capture(rgb, fw, fh, labels, now_ts);
+    sd_enqueue_capture(rgb, fw, fh, labels, ACAP_DEVICE_Timestamp());
     /* Deliberately no request here: the gate self-clears, so the buffer goes
      * away after this frame and the next interval asks for a fresh one.
      * Pre-requesting would leave a frame sitting until the next interval and
@@ -219,11 +300,16 @@ static void sd_capture_tick(cJSON* detections, int modelWidth, int modelHeight) 
 
     ACAP_STATUS_SetNumber("sd_capture", "count", sd_image_count_cached());
     ACAP_STATUS_SetNumber("sd_capture", "dropped", sd_dropped_count());
+    ACAP_STATUS_SetString("sd_capture", "error", sd_last_error());
     if (sd_image_count_cached() >= max_images)
         LOG_WARN("%s: SD capture reached max %d images\n", __func__, max_images);
 }
 
 void Output(cJSON* detections, int modelWidth, int modelHeight) {
+    cJSON* allSettings = ACAP_Get_Config("settings");
+    if (allSettings)
+        update_events(detections, allSettings);
+
     if (!detections || cJSON_GetArraySize(detections) == 0) {
         cJSON* emptyArr = cJSON_CreateArray();
         ACAP_STATUS_SetObject("labels", "detections", emptyArr);
@@ -241,7 +327,7 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
 
     double now = ACAP_DEVICE_Timestamp();
 
-    cJSON* settings = ACAP_Get_Config("settings");
+    cJSON* settings = allSettings;
     if (!settings) {
         LOG_TRACE("ERROR %s - no settings>\n", __func__);
         return;
@@ -270,25 +356,6 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
 
     MQTT_Publish_JSON(topic, mqttPayload, 0, 0);
     cJSON_Delete(mqttPayload);
-    lastDetectionsWereEmpty = (cJSON_GetArraySize(detections) == 0);
-
-    // --- Adaptive event gating
-    const char *prioritize = cJSON_GetObjectItem(settings, "prioritize")?cJSON_GetObjectItem(settings, "prioritize")->valuestring:"accuracy";
-
-    /* HeavyX fix: upstream read group "mode" but main.c writes "model",
-     * so the adaptive window always saw 0 and clamped to MAX_ROLLING */
-    double averageInferenceTime = ACAP_STATUS_Double("model", "averageTime");
-    int   desired_window_ms = 1000;
-    int   min_frames_in_window = 3;
-    int   window_size = (int)((desired_window_ms + averageInferenceTime - 1) / averageInferenceTime);
-    if (window_size < 2) window_size = 2;
-    if (window_size > MAX_ROLLING) window_size = MAX_ROLLING;
-
-    cJSON* logic = cJSON_GetObjectItem(settings, "eventLogic");
-    if (logic) {
-        if (cJSON_GetObjectItem(logic, "frames")) min_frames_in_window = cJSON_GetObjectItem(logic, "frames")->valueint;
-        if (cJSON_GetObjectItem(logic, "window")) desired_window_ms = cJSON_GetObjectItem(logic, "window")->valueint;
-    }
 
     // Cropping settings
     int leftborder_offset   = cropping && cJSON_GetObjectItem(cropping, "leftborder") ?
@@ -300,11 +367,7 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
     int bottomborder_offset = cropping && cJSON_GetObjectItem(cropping, "bottomborder") ?
                                 cJSON_GetObjectItem(cropping, "bottomborder")->valueint : 0;
 
-    int idx = 0;
     cJSON* detection = detections->child;
-    char frame_labels[MAX_LABELS][64];
-    int n_frame_labels = 0;
-
     while (detection) {
         const char* label = "Undefined";
         int conf = 0;
@@ -319,53 +382,6 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
         if ((timestampObj = cJSON_GetObjectItem(detection, "timestamp")))
             if (cJSON_IsNumber(timestampObj)) timestamp = timestampObj->valuedouble;
 
-        if (n_frame_labels < MAX_LABELS) {
-            strncpy(frame_labels[n_frame_labels++], label, 63);
-            frame_labels[n_frame_labels - 1][63] = 0;
-        }
-
-        LabelEventState* evt = find_or_create_label_state(label);
-        if (!evt) { idx++; detection = detection->next; continue; }
-
-        if (strcmp(prioritize, "speed") == 0) {
-            if (evt->state == 0) {
-                evt->state = 1;
-                evt->last_detect_time = now;
-                ACAP_EVENTS_Fire_State(label, 1);
-                snprintf(topic, sizeof(topic), "event/%s/%s/true", ACAP_DEVICE_Prop("serial"), label);
-
-                // Create temp object for event
-                cJSON* eventPayload = cJSON_Duplicate(detection, 1);
-                cJSON_AddTrueToObject(eventPayload, "state");
-                MQTT_Publish_JSON(topic, eventPayload, 0, 0);
-                cJSON_Delete(eventPayload);
-            } else {
-                evt->last_detect_time = now;
-            }
-        } else {
-            evt->rolling_head = (evt->rolling_head + 1) % window_size;
-            evt->rolling[evt->rolling_head] = 1;
-            if (evt->rolling_count < window_size) evt->rolling_count++;
-            evt->last_detect_time = now;
-
-            int sum = 0;
-            for (int i = 0; i < evt->rolling_count; ++i)
-                sum += evt->rolling[i];
-            if ((evt->state == 0) && (sum >= min_frames_in_window)) {
-                evt->state = 1;
-                evt->last_detect_time = now;
-                ACAP_EVENTS_Fire_State(label, 1);
-                snprintf(topic, sizeof(topic), "event/%s/%s/true", ACAP_DEVICE_Prop("serial"), label);
-
-                // Create temp object for event
-                cJSON* eventPayload = cJSON_Duplicate(detection, 1);
-                cJSON_AddTrueToObject(eventPayload, "state");
-                MQTT_Publish_JSON(topic, eventPayload, 0, 0);
-                cJSON_Delete(eventPayload);
-            }
-            if (evt->state == 1) evt->last_detect_time = now;
-        }
-
         // Cropping output path (MQTT / HTTP only — SD card uses full-frame export below)
         if (cropping_active) {
             int crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0, img_w = 0, img_h = 0;
@@ -374,6 +390,11 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
                 Model_GetImageData(detection, &jpeg_size,
                                    &crop_x, &crop_y, &crop_w, &crop_h,
                                    &img_w, &img_h);
+
+            if (!jpeg_data) {
+                detection = detection->next;
+                continue;
+            }
 
             crop_x = leftborder_offset;
             crop_y = topborder_offset;
@@ -384,7 +405,7 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
             const char* imageDataBase64 = output_crop_cache_add(
                 jpeg_data, jpeg_size, label, conf, crop_x, crop_y, crop_w, crop_h, img_w, img_h);
 
-            double now_ts = ACAP_DEVICE_Timestamp();
+            double now_ts = mono_ms();
             if (imageDataBase64 && now_ts - last_output_time_ms > throttle) {
                 last_output_time_ms = now_ts;
 
@@ -425,15 +446,8 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
                                             cJSON_GetObjectItem(cropping, "http_token")->valuestring : NULL;
 
                         if (url && url[0] != 0) {
-                            int http_ok = output_http_post_json(url, payload, authentication, username, password, token);
-                            if (!http_ok) {
-                                LOG_WARN("HTTP POST failed: %s\n", url);
-                                ACAP_STATUS_SetString("output", "httpCropError", "HTTP POST failed");
-                                ACAP_STATUS_SetString("output", "httpCropErrorUrl", url);
-                                ACAP_STATUS_SetNumber("output", "httpCropErrorTime", ACAP_DEVICE_Timestamp());
-                            } else {
-                                ACAP_STATUS_SetNull("output", "httpCropError");
-                            }
+                            /* Sent by a worker thread, which reports the result */
+                            output_http_post_json(url, payload, authentication, username, password, token);
                         } else {
                             LOG_WARN("HTTP export enabled, but URL is not set.\n");
                             ACAP_STATUS_SetString("output", "httpCropError", "HTTP export enabled but URL not configured");
@@ -444,22 +458,7 @@ void Output(cJSON* detections, int modelWidth, int modelHeight) {
                 }
             }
         }
-        idx++;
         detection = detection->next;
-    }
-
-    // Mark 0 for non-detected labels for rolling buffer
-    if (strcmp(prioritize, "accuracy") == 0) {
-        for (int i = 0; i < eventsCache_len; ++i) {
-            int seen = 0;
-            for (int j = 0; j < n_frame_labels; ++j)
-                if (strcmp(eventsCache[i].name, frame_labels[j]) == 0) seen = 1;
-            if (!seen) {
-                eventsCache[i].rolling_head = (eventsCache[i].rolling_head + 1) % window_size;
-                eventsCache[i].rolling[eventsCache[i].rolling_head] = 0;
-                if (eventsCache[i].rolling_count < window_size) eventsCache[i].rolling_count++;
-            }
-        }
     }
 
     sd_capture_tick(detections, modelWidth, modelHeight);
@@ -503,7 +502,7 @@ void Output_init(void) {
 
     // Initialize SD capture image count in status from disk
     int initial_count = sd_count_images();
-    ACAP_STATUS_SetNumber("sd_capture", "count", initial_count);
+    ACAP_STATUS_SetNumber("sd_capture", "count", initial_count > 0 ? initial_count : 0);
 
     // Optionally: Cleanup crop cache every 5 minutes
 //    g_timeout_add_seconds(300, output_crop_cache_cleanup, NULL);

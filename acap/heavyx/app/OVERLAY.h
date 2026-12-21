@@ -11,6 +11,9 @@
 
 #include "cJSON.h"
 
+/* Call first thing in main, before any thread is started. */
+void OVERLAY_Env(const char *package);
+
 /* Non-fatal on failure (status "overlay.created" reflects the truth):
  * detection must run even when the overlay engine is unavailable. */
 int  OVERLAY_Init(cJSON *settings);

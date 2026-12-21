@@ -37,6 +37,9 @@
 // Global variables
 static cJSON* app = NULL;
 static cJSON* status_container = NULL;
+/* Guards the status tree and the list of children of `app`: the main loop
+ * replaces status nodes many times per frame while the HTTP thread prints. */
+pthread_mutex_t status_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 cJSON* 		ACAP_STATUS(void);
 int			ACAP_HTTP(void);
@@ -53,6 +56,117 @@ static char ACAP_package_name[ACAP_MAX_PACKAGE_NAME];
 static ACAP_Config_Update ACAP_UpdateCallback = NULL;
 cJSON* SplitString(const char* input, const char* delimiter);
 
+/*-----------------------------------------------------
+ * Running work on the main loop
+ *
+ * Settings are read all over the main loop without locks, so the HTTP thread
+ * must never change them itself: replacing a node frees it, possibly while
+ * a frame is using it. It hands the change over instead and waits. Because
+ * the HTTP thread is blocked meanwhile, it cannot be printing them either.
+ *-----------------------------------------------------*/
+typedef struct {
+    void (*fn)(void*);
+    void* data;
+    enum { CALL_WAITING, CALL_RUNNING, CALL_DONE, CALL_ABANDONED } state;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+} MainCall;
+
+static void main_call_free(MainCall* call) {
+    pthread_mutex_destroy(&call->lock);
+    pthread_cond_destroy(&call->cond);
+    free(call);
+}
+
+static gboolean main_call_run(gpointer user_data) {
+    MainCall* call = user_data;
+    pthread_mutex_lock(&call->lock);
+    if (call->state == CALL_ABANDONED) {
+        pthread_mutex_unlock(&call->lock);
+        main_call_free(call);
+        return G_SOURCE_REMOVE;
+    }
+    call->state = CALL_RUNNING;
+    pthread_mutex_unlock(&call->lock);
+    call->fn(call->data);
+    pthread_mutex_lock(&call->lock);
+    call->state = CALL_DONE;
+    pthread_cond_signal(&call->cond);
+    pthread_mutex_unlock(&call->lock);
+    return G_SOURCE_REMOVE;
+}
+
+int ACAP_Run_On_Main(void (*fn)(void*), void* data) {
+    MainCall* call = calloc(1, sizeof(*call));
+    if (!call) return 0;
+    call->fn = fn;
+    call->data = data;
+    call->state = CALL_WAITING;
+    pthread_mutex_init(&call->lock, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&call->cond, &attr);
+    pthread_condattr_destroy(&attr);
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += 10;
+
+    /* Above the idle priority inference runs at, so it does not queue behind it */
+    g_idle_add_full(G_PRIORITY_DEFAULT, main_call_run, call, NULL);
+
+    pthread_mutex_lock(&call->lock);
+    while (call->state != CALL_DONE) {
+        int err = pthread_cond_timedwait(&call->cond, &call->lock, &deadline);
+        if (err && call->state == CALL_WAITING) {
+            /* Not started (the app is still loading, or stopping): withdraw it.
+             * main_call_run frees the record if it ever gets there. */
+            call->state = CALL_ABANDONED;
+            pthread_mutex_unlock(&call->lock);
+            return 0;
+        }
+        if (err && call->state == CALL_RUNNING)
+            pthread_cond_wait(&call->cond, &call->lock);
+    }
+    pthread_mutex_unlock(&call->lock);
+    main_call_free(call);
+    return 1;
+}
+
+/* Merges `update` into `target` for keys `target` already has, one level into
+ * objects. A value of a different type is refused: code reads these without
+ * checking, and a wrong type is saved to disk, so {"size":{}} or
+ * {"prioritize":1} used to crash the app again after every restart. */
+static int same_kind(const cJSON* a, const cJSON* b) {
+    if (cJSON_IsBool(a)) return cJSON_IsBool(b);
+    return (a->type & 0xFF) == (b->type & 0xFF);
+}
+
+static void merge_settings(cJSON* target, const cJSON* update) {
+    for (const cJSON* item = update ? update->child : NULL; item; item = item->next) {
+        cJSON* current = item->string ? cJSON_GetObjectItem(target, item->string) : NULL;
+        if (!current) continue;
+        if (!same_kind(current, item)) {
+            LOG_WARN("Settings: ignored %s, wrong type\n", item->string);
+            continue;
+        }
+        if (!cJSON_IsObject(current)) {
+            cJSON_ReplaceItemInObject(target, item->string, cJSON_Duplicate(item, 1));
+            continue;
+        }
+        for (const cJSON* sub = item->child; sub; sub = sub->next) {
+            cJSON* existing = cJSON_GetObjectItem(current, sub->string);
+            if (!existing) {
+                cJSON_AddItemToObject(current, sub->string, cJSON_Duplicate(sub, 1));
+            } else if (same_kind(existing, sub)) {
+                cJSON_ReplaceItemInObject(current, sub->string, cJSON_Duplicate(sub, 1));
+            } else {
+                LOG_WARN("Settings: ignored %s.%s, wrong type\n", item->string, sub->string);
+            }
+        }
+    }
+}
 
 /*-----------------------------------------------------
  * Core Functions Implementation
@@ -102,12 +216,9 @@ cJSON* ACAP(const char* package, ACAP_Config_Update callback) {
     
     cJSON* savedSettings = ACAP_FILE_Read("localdata/settings.json");
     if (savedSettings) {
-        cJSON* prop = savedSettings->child;
-        while (prop) {
-            if (cJSON_GetObjectItem(settings, prop->string))
-				cJSON_ReplaceItemInObject(settings, prop->string, cJSON_Duplicate(prop, 1));
-            prop = prop->next;
-        }
+        /* Merged, not replaced, so options added since the save keep their
+         * defaults instead of disappearing. */
+        merge_settings(settings, savedSettings);
         cJSON_Delete(savedSettings);
     }
 
@@ -140,6 +251,21 @@ cJSON* ACAP(const char* package, ACAP_Config_Update callback) {
 }
 
 
+/* Prints under the lock but sends after releasing it, so a slow browser
+ * cannot hold up the main loop. */
+static void respond_json_locked(ACAP_HTTP_Response response, const cJSON* object) {
+    pthread_mutex_lock(&status_mutex);
+    char* text = object ? cJSON_PrintUnformatted(object) : NULL;
+    pthread_mutex_unlock(&status_mutex);
+    if (!text) {
+        ACAP_HTTP_Respond_Error(response, 500, "Out of memory");
+        return;
+    }
+    ACAP_HTTP_Header_JSON(response);
+    ACAP_HTTP_Respond_Data(response, strlen(text), text);
+    free(text);
+}
+
 static void
 ACAP_ENDPOINT_app(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request) {
     // Check request method
@@ -151,7 +277,19 @@ ACAP_ENDPOINT_app(const ACAP_HTTP_Response response, const ACAP_HTTP_Request req
         return;
     }
 	
-    ACAP_HTTP_Respond_JSON(response, app);
+    respond_json_locked(response, app);
+}
+
+static void apply_settings(void* params) {
+    cJSON* settings = cJSON_GetObjectItem(app, "settings");
+    merge_settings(settings, params);
+    if (ACAP_UpdateCallback) {
+        for (cJSON* param = ((cJSON*)params)->child; param; param = param->next) {
+            cJSON* current = cJSON_GetObjectItem(settings, param->string);
+            if (current) ACAP_UpdateCallback(param->string, current);
+        }
+        ACAP_UpdateCallback("settings", settings);
+    }
 }
 
 static void
@@ -173,7 +311,7 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
     if (strcmp(method, "POST") == 0) {
         // Verify content type
         const char* contentType = ACAP_HTTP_Get_Content_Type(request);
-        if (!contentType || strcmp(contentType, "application/json") != 0) {
+        if (!contentType || strncmp(contentType, "application/json", 16) != 0) {
             ACAP_HTTP_Respond_Error(response, 415, "Unsupported Media Type - Use application/json");
             return;
         }
@@ -193,25 +331,15 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
 
         LOG_TRACE("%s: %s\n", __func__, request->postData);
 
-        // Update settings
-        cJSON* settings = cJSON_GetObjectItem(app, "settings");
-        cJSON* param = params->child;
-        while (param) {
-            if (cJSON_GetObjectItem(settings, param->string)) {
-                cJSON_ReplaceItemInObject(settings, param->string, cJSON_Duplicate(param, 1));
-				if (ACAP_UpdateCallback)
-					ACAP_UpdateCallback(param->string, cJSON_GetObjectItem(settings,param->string) );
-            }
-            param = param->next;
-        }
-
-        // Cleanup and save
+        int applied = ACAP_Run_On_Main(apply_settings, params);
         cJSON_Delete(params);
-        ACAP_FILE_Write("localdata/settings.json", settings);
-
-        // Notify about update
-        if (ACAP_UpdateCallback) {
-            ACAP_UpdateCallback("settings", settings);
+        if (!applied) {
+            ACAP_HTTP_Respond_Error(response, 503, "The app is still starting. Try again shortly.");
+            return;
+        }
+        if (!ACAP_FILE_Write("localdata/settings.json", cJSON_GetObjectItem(app, "settings"))) {
+            ACAP_HTTP_Respond_Error(response, 500, "Settings applied but could not be saved");
+            return;
         }
 
         ACAP_HTTP_Respond_Text(response, "Settings updated successfully");
@@ -230,11 +358,13 @@ const char* ACAP_Name(void) {
 int
 ACAP_Set_Config(const char* service, cJSON* serviceSettings ) {
 	LOG_TRACE("%s: %s\n",__func__,service);
-	if( cJSON_GetObjectItem(app,service) ) {
-		LOG_TRACE("%s: %s already registered\n",__func__,service);
-		return 1;
-	}
-	cJSON_AddItemToObject( app, service, serviceSettings );
+	/* Adding NULL would do nothing; app owns whatever is registered here. */
+	if( !serviceSettings )
+		return 0;
+	pthread_mutex_lock(&status_mutex);
+	if( !cJSON_GetObjectItem(app,service) )
+		cJSON_AddItemToObject( app, service, serviceSettings );
+	pthread_mutex_unlock(&status_mutex);
 	return 1;
 }
 
@@ -405,6 +535,7 @@ void ACAP_HTTP_Process() {
     socket_path = getenv("FCGI_SOCKET_NAME");
     if (!socket_path) {
         LOG_WARN("Failed to get FCGI_SOCKET_NAME\n");
+        sleep(1);   /* called in a loop: do not spin */
         return;
     }
 
@@ -413,6 +544,8 @@ void ACAP_HTTP_Process() {
         fcgi_sock = FCGX_OpenSocket(socket_path, 5);
         if (fcgi_sock < 0) {
             LOG_WARN("Failed to open FCGI socket\n");
+            fcgi_sock = -1;
+            sleep(1);
             return;
         }
         chmod(socket_path, 0777);
@@ -421,6 +554,7 @@ void ACAP_HTTP_Process() {
     // Initialize request
     if (FCGX_InitRequest(&request, fcgi_sock, 0) != 0) {
         LOG_WARN("FCGX_InitRequest failed\n");
+        sleep(1);
         return;
     }
 
@@ -484,6 +618,9 @@ cleanup:
         free((void*)requestData.postData);
     }
     FCGX_Finish_r(&request);
+    /* The request record is set up afresh for every call, so a connection the
+     * web server asked to keep alive would be forgotten while still open. */
+    FCGX_Free(&request, 1);
     return;
 }
 
@@ -691,15 +828,16 @@ int ACAP_HTTP_Respond_Text(ACAP_HTTP_Response response, const char* message) {
         return 0;
     }
 
+    /* Not through Respond_String: that formats into 4 KB and sends nothing at
+     * all when the text is longer. */
+    size_t length = strlen(message);
     return ACAP_HTTP_Header_TEXT(response) &&
-           ACAP_HTTP_Respond_String(response, "%s", message);
+           (length == 0 || ACAP_HTTP_Respond_Data(response, length, message));
 }
 
 /*------------------------------------------------------------------
  * Status Management Implementation
  *------------------------------------------------------------------*/
-
-pthread_mutex_t status_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void ACAP_ENDPOINT_status(const ACAP_HTTP_Response response, const ACAP_HTTP_Request request) {
 																						  
@@ -710,14 +848,7 @@ static void ACAP_ENDPOINT_status(const ACAP_HTTP_Response response, const ACAP_H
         return;
     }
 
-    pthread_mutex_lock(&status_mutex);
-
-    if (!status_container)
-        status_container = cJSON_CreateObject();
-
-    ACAP_HTTP_Respond_JSON(response, status_container);
-
-    pthread_mutex_unlock(&status_mutex);
+    respond_json_locked(response, status_container);
 }
 
 cJSON* ACAP_STATUS(void) {
@@ -728,6 +859,7 @@ cJSON* ACAP_STATUS(void) {
     return status_container;
 }
 
+/* Finds or creates a group. Call with status_mutex held. */
 cJSON* ACAP_STATUS_Group(const char* name) {
     if (!name || !status_container) {
         return NULL;
@@ -752,13 +884,12 @@ void ACAP_STATUS_SetBool(const char* group, const char* name, int state) {
         return;
     }
 
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
     if (!groupObj) {
-		LOG_TRACE("%s: Unknown %s\n",__func__,group);
+        pthread_mutex_unlock(&status_mutex);
         return;
     }
-
-    pthread_mutex_lock(&status_mutex);
 
     cJSON* item = cJSON_GetObjectItem(groupObj, name);
     if (item) {
@@ -776,12 +907,12 @@ void ACAP_STATUS_SetNumber(const char* group, const char* name, double value) {
         return;
     }
 
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
     if (!groupObj) {
+        pthread_mutex_unlock(&status_mutex);
         return;
     }
-
-    pthread_mutex_lock(&status_mutex);
 
     cJSON* item = cJSON_GetObjectItem(groupObj, name);
     if (item) {
@@ -798,12 +929,12 @@ void ACAP_STATUS_SetString(const char* group, const char* name, const char* stri
         return;
     }
 
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
     if (!groupObj) {
+        pthread_mutex_unlock(&status_mutex);
         return;
     }
-
-    pthread_mutex_lock(&status_mutex);
 
     cJSON* item = cJSON_GetObjectItem(groupObj, name);
     if (item) {
@@ -820,12 +951,12 @@ void ACAP_STATUS_SetObject(const char* group, const char* name, cJSON* data) {
         return;
     }
 
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
     if (!groupObj) {
+        pthread_mutex_unlock(&status_mutex);
         return;
     }
-
-    pthread_mutex_lock(&status_mutex);
 
     cJSON* item = cJSON_GetObjectItem(groupObj, name);
     if (item) {
@@ -843,11 +974,12 @@ void ACAP_STATUS_SetNull(const char* group, const char* name) {
         return;
     }
 
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
     if (!groupObj) {
+        pthread_mutex_unlock(&status_mutex);
         return;
     }
-    pthread_mutex_lock(&status_mutex);
 
     cJSON* item = cJSON_GetObjectItem(groupObj, name);
     if (item) {
@@ -863,37 +995,30 @@ void ACAP_STATUS_SetNull(const char* group, const char* name) {
  *------------------------------------------------------------------*/
 
 int ACAP_STATUS_Bool(const char* group, const char* name) {
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
-    if (!groupObj) {
-		LOG_TRACE("%s: Invalid group \n",__func__);
-        return 0;
-    }
-
-    cJSON* item = cJSON_GetObjectItem(groupObj, name);
-	if( !item ) {
-		return 0;
-	}
-    return item->type == cJSON_True?1:0;
+    cJSON* item = groupObj ? cJSON_GetObjectItem(groupObj, name) : NULL;
+    int value = item && cJSON_IsTrue(item);
+    pthread_mutex_unlock(&status_mutex);
+    return value;
 }
 
 int ACAP_STATUS_Int(const char* group, const char* name) {
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
-    if (!groupObj) {
-        return 0;
-    }
-
-    cJSON* item = cJSON_GetObjectItem(groupObj, name);
-    return item && cJSON_IsNumber(item) ? item->valueint : 0;
+    cJSON* item = groupObj ? cJSON_GetObjectItem(groupObj, name) : NULL;
+    int value = item && cJSON_IsNumber(item) ? item->valueint : 0;
+    pthread_mutex_unlock(&status_mutex);
+    return value;
 }
 
 double ACAP_STATUS_Double(const char* group, const char* name) {
+    pthread_mutex_lock(&status_mutex);
     cJSON* groupObj = ACAP_STATUS_Group(group);
-    if (!groupObj) {
-        return 0.0;
-    }
-
-    cJSON* item = cJSON_GetObjectItem(groupObj, name);
-    return item && cJSON_IsNumber(item) ? item->valuedouble : 0.0;
+    cJSON* item = groupObj ? cJSON_GetObjectItem(groupObj, name) : NULL;
+    double value = item && cJSON_IsNumber(item) ? item->valuedouble : 0.0;
+    pthread_mutex_unlock(&status_mutex);
+    return value;
 }
 
 char* ACAP_STATUS_String(const char* group, const char* name) {
@@ -1265,6 +1390,7 @@ cJSON* ACAP_DEVICE(void) {
 	}
 	if( items )
 		cJSON_Delete(items);
+	items = 0;
 
 	cJSON_AddItemToObject(ACAP_DEVICE_Container,"location",GetLocationData());
 	
@@ -1282,6 +1408,7 @@ cJSON* ACAP_DEVICE(void) {
 	}
 	if( items )
 		cJSON_Delete(items);
+	items = 0;
  
 	//Get Camera Resolutions
 	cJSON* resolutions = cJSON_CreateObject();
@@ -1540,58 +1667,53 @@ cJSON* ACAP_FILE_Read(const char* filepath) {
     return object;
 }
 
-int ACAP_FILE_Write(const char* filepath, cJSON* object) {
-    if (!filepath || !object) {
+/* Writes to a temporary file and renames it into place, so a power cut or a
+ * full disk leaves the previous version intact instead of a truncated one. */
+int ACAP_FILE_WriteBinary(const char* filepath, const void* data, size_t length) {
+    if (!filepath || !data) {
         LOG_WARN("Invalid parameters for file write\n");
         return 0;
     }
 
-    FILE* file = ACAP_FILE_Open(filepath, "w");
+    char path[ACAP_MAX_PATH_LENGTH * 2], temp[ACAP_MAX_PATH_LENGTH * 2 + 8];
+    snprintf(path, sizeof(path), "%s%s", ACAP_FILE_Path, filepath);
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
+
+    FILE* file = fopen(temp, "wb");
     if (!file) {
-        LOG_WARN("Error opening %s for writing\n", filepath);
+        LOG_WARN("Error opening %s for writing: %s\n", temp, strerror(errno));
         return 0;
     }
+    int ok = fwrite((void*)data, 1, length, file) == length;
+    ok = fflush(file) == 0 && ok;
+    ok = fsync(fileno(file)) == 0 && ok;
+    ok = fclose(file) == 0 && ok;
+    if (ok && rename(temp, path) != 0)
+        ok = 0;
+    if (!ok) {
+        LOG_WARN("Could not save %s: %s\n", filepath, strerror(errno));
+        remove(temp);
+    }
+    return ok;
+}
 
+int ACAP_FILE_Write(const char* filepath, cJSON* object) {
+    if (!object) {
+        LOG_WARN("Invalid parameters for file write\n");
+        return 0;
+    }
     char* jsonString = cJSON_Print(object);
     if (!jsonString) {
         LOG_WARN("JSON serialization error for %s\n", filepath);
-        fclose(file);
         return 0;
     }
-
-    int result = fputs(jsonString, file);
+    int ok = ACAP_FILE_WriteBinary(filepath, jsonString, strlen(jsonString));
     free(jsonString);
-    fclose(file);
-
-    if (result < 0) {
-        LOG_WARN("Could not save data to %s\n", filepath);
-        return 0;
-    }
-
-    return 1;
+    return ok;
 }
 
 int ACAP_FILE_WriteData(const char* filepath, const char* data) {
-    if (!filepath || !data) {
-        LOG_WARN("Invalid parameters for file write data\n");
-        return 0;
-    }
-
-    FILE* file = ACAP_FILE_Open(filepath, "w");
-    if (!file) {
-        LOG_WARN("Error opening %s for writing data\n", filepath);
-        return 0;
-    }
-
-    int result = fputs(data, file);
-    fclose(file);
-
-    if (result < 0) {
-        LOG_WARN("Could not save raw data to %s\n", filepath);
-        return 0;
-    }
-
-    return 1;
+    return data ? ACAP_FILE_WriteBinary(filepath, data, strlen(data)) : 0;
 }
 
 int ACAP_FILE_Exists(const char* filepath) {
@@ -1684,7 +1806,8 @@ ACAP_EVENTS() {
 		ACAP_EVENTS_Add_Event_JSON( event );
 		event = event->next;
 	}
-	return events;
+	cJSON_Delete(events);
+	return 0;
 }
 
 int
@@ -2360,6 +2483,11 @@ char* ACAP_VAPIX_Get(const char* endpoint) {
     curl_easy_setopt(VAPIX_CURL, CURLOPT_HTTPGET, 1L); // Explicitly set GET method
     curl_easy_setopt(VAPIX_CURL, CURLOPT_WRITEFUNCTION, append_to_buffer_callback);
     curl_easy_setopt(VAPIX_CURL, CURLOPT_WRITEDATA, &response);
+    /* Without these a web server that accepts but never answers blocks the
+     * caller for good: the PTZ thread, and shutdown waiting to join it. */
+    curl_easy_setopt(VAPIX_CURL, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(VAPIX_CURL, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(VAPIX_CURL, CURLOPT_NOSIGNAL, 1L);
 
     CURLcode res = curl_easy_perform(VAPIX_CURL);
     free(url);
@@ -2404,6 +2532,11 @@ char* ACAP_VAPIX_Post(const char* endpoint, const char* request) {
     curl_easy_setopt(VAPIX_CURL, CURLOPT_POSTFIELDS, request);
     curl_easy_setopt(VAPIX_CURL, CURLOPT_WRITEFUNCTION, append_to_buffer_callback);
     curl_easy_setopt(VAPIX_CURL, CURLOPT_WRITEDATA, &response);
+    /* Without these a web server that accepts but never answers blocks the
+     * caller for good: the PTZ thread, and shutdown waiting to join it. */
+    curl_easy_setopt(VAPIX_CURL, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(VAPIX_CURL, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(VAPIX_CURL, CURLOPT_NOSIGNAL, 1L);
 
     CURLcode res = curl_easy_perform(VAPIX_CURL);
     free(url);
@@ -2432,13 +2565,14 @@ static char* parse_credentials(GVariant* result) {
     char* password           = NULL;
 
     g_variant_get(result, "(&s)", &credentials_string);
-    if (sscanf(credentials_string, "%m[^:]:%ms", &id, &password) != 2)
-        LOG_WARN("%s: Error parsing credential string %s", __func__, credentials_string);
-    char* credentials = g_strdup_printf("%s:%s", id, password);
+    char* credentials = NULL;
+    if (sscanf(credentials_string, "%m[^:]:%ms", &id, &password) == 2)
+        credentials = g_strdup_printf("%s:%s", id, password);
+    else
+        LOG_WARN("%s: Could not parse the service account credentials\n", __func__);
 
     free(id);
     free(password);
-	LOG_TRACE("%s: %s\n",__func__, credentials);
     return credentials;
 }
 
@@ -2446,7 +2580,8 @@ static char* retrieve_vapix_credentials(const char* username) {
     GError* error               = NULL;
     GDBusConnection* connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
     if (!connection) {
-        LOG_TRACE("%s: Error connecting to D-Bus: %s",__func__, error->message);
+        LOG_WARN("%s: Error connecting to D-Bus: %s\n",__func__, error->message);
+		g_error_free(error);
 		return 0;
 	}
 
@@ -2467,7 +2602,8 @@ static char* retrieve_vapix_credentials(const char* username) {
                                                    NULL,
                                                    &error);
     if (!result) {
-        LOG_WARN("%s: Error invoking D-Bus method: %s",__func__, error->message);
+        LOG_WARN("%s: Error invoking D-Bus method: %s\n",__func__, error->message);
+		g_error_free(error);
 		g_object_unref(connection);
 		return 0;
 	}
@@ -2494,22 +2630,17 @@ void ACAP_Cleanup(void) {
     // Clean up other resources
     ACAP_HTTP_Cleanup();
 	
-    if (status_container) {
-        cJSON_Delete(status_container);
-        status_container = NULL;
-    }
+    /* status, device, model and mqtt were all registered with ACAP_Set_Config
+     * and so belong to app. Deleting them one by one as well freed them twice
+     * and aborted every shutdown before the model could be released. */
+    pthread_mutex_lock(&status_mutex);
+    cJSON* tree = app;
+    app = NULL;
+    status_container = NULL;
+    ACAP_DEVICE_Container = NULL;
+    pthread_mutex_unlock(&status_mutex);
+    cJSON_Delete(tree);
 
-	LOG_TRACE("%s:",__func__);
-    if (app) {
-        cJSON_Delete(app);
-        app = NULL;
-    }
-    
-    if (ACAP_DEVICE_Container) {
-        cJSON_Delete(ACAP_DEVICE_Container);
-        ACAP_DEVICE_Container = NULL;
-    }
-    
     http_node_count = 0;
     ACAP_UpdateCallback = NULL;
 }

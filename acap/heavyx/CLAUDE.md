@@ -51,8 +51,12 @@ rebuild. Trained via the repo-root `scripts/` pipeline.
 
 ## Critical conventions
 
-- New settings keys MUST be pre-declared in `app/settings/settings.json` —
-  the POST merge silently drops unknown keys.
+- New settings keys MUST be pre-declared in `app/settings/settings.json` -
+  the POST merge silently drops unknown top-level keys. Nested objects are
+  merged one level deep (since 1.7.0), so post only what changed; a value of
+  the wrong type is refused. Arrays are replaced whole.
+- Settings are changed on the main loop only. HTTP handlers hand the change
+  over with `ACAP_Run_On_Main()`, which waits for it.
 - New HTTP endpoints need BOTH `ACAP_HTTP_Node()` registration AND a
   manifest `httpConfig` entry.
 - Threading: detection, timers, and overlay callbacks share the GLib main
@@ -60,6 +64,11 @@ rebuild. Trained via the repo-root `scripts/` pipeline.
   pthread — never mutate steering/overlay state from them.
 - Never retain the detections cJSON pointer past the hook (main.c deletes
   it); deep-copy (see PTZ_Feed / OVERLAY_Update).
+- Recovery is by restart: `ImageProcessFailed()` retries, then `restart_app()`
+  leaves through the normal shutdown after 30 s without a good frame. VDO and
+  larod need setting up from scratch after an error, never retry in process.
+- Anything registered with `ACAP_Set_Config` belongs to `app` and is freed by
+  `ACAP_Cleanup`. Do not free it yourself.
 - `runMode` is `respawn` — the model-upload endpoint restarts by SIGTERM.
 
 ## Web UI

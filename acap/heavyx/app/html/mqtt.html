@@ -317,7 +317,6 @@
     <div class="toast-container position-fixed top-0 end-0 p-3"></div>
 
 <script>
-let MQTT_Client = 0;
 var app = null;
 
 $(document).ready(function() {
@@ -332,14 +331,10 @@ $(document).ready(function() {
 			document.title = app.manifest.acapPackageConf.setup.friendlyName;
 			$('.acapName').text(app.manifest.acapPackageConf.setup.friendlyName);
 			$("#mqtt_status").val(app.status.mqtt.status);
-			$("#ws_port").val(app.settings.WS_Port);
-			$("#wss_port").val(app.settings.WSS_Port);
-			$("#tls").prop("checked", app.settings.tls);
 			updateButtonState(app.status.mqtt);
 		},
 		error: function(response) {
 			showToast("The application is not running",'danger');
-			updateConnectionStatus("Disconnected");
 		}
 	});
 
@@ -359,7 +354,7 @@ $(document).ready(function() {
 			if( mqtt.tls === false ) {
 				$("#mqtt_tls").val("none");
 			} else {
-				if( mqtt.validate )
+				if( mqtt.verify )
 					$("#mqtt_tls").val("verify");
 				else
 					$("#mqtt_tls").val("noverify");
@@ -381,8 +376,6 @@ $(document).ready(function() {
 				// Update status text
 				$("#mqtt_status").val(data.mqtt.status);
 				updateButtonState(data.mqtt);
-				if( data.mqtt.connected && !MQTT_Client )
-					ConnectWebSocketClient();
 			},
 			error: function(data) {
 				console.error("Failed to fetch status:", data);
@@ -421,8 +414,9 @@ $("#connect").click(function() {
 
 	if( isConnected ) {
 		$.ajax({
-			type: "GET",
-			url: 'mqtt?action=disconnect',
+			type: "POST",
+			url: 'mqtt',
+			data: { action: 'disconnect' },
 			dataType: 'text',
 			success: function(response) {
 				showToast("Disconnected","success");
@@ -454,9 +448,9 @@ $("#connect").click(function() {
 			settings.verify = false;
 		}
 		$.ajax({
-			type: "GET",
-			url: 'mqtt?json=' + encodeURI(JSON.stringify(settings)),
-			contentType: 'application/json',
+			type: "POST",   // keeps the password out of the URL
+			url: 'mqtt',
+			data: { json: JSON.stringify(settings) },
 			dataType: 'text',
 			success: function(response) {
 				showToast("Updated and connected","success");
@@ -483,9 +477,9 @@ $("#update_payload").click(function() {
 	};
 
 	$.ajax({
-		type: "GET",
-		url: 'mqtt?json=' + encodeURI(JSON.stringify(settings)),
-		contentType: 'application/json',
+		type: "POST",
+		url: 'mqtt',
+		data: { json: JSON.stringify(settings) },
 		dataType: 'text',
 		success: function(response) {
 			showToast("System properties updated","success");

@@ -111,7 +111,13 @@ createImgProvider(unsigned int w, unsigned int h, unsigned int numFrames, VdoFor
     }
     mtxInitialized = true;
 
-    if (pthread_cond_init(&provider->frameDeliverCond, NULL)) {
+    // Monotonic, so an NTP step cannot stretch or cut the frame timeout.
+    pthread_condattr_t condAttr;
+    pthread_condattr_init(&condAttr);
+    pthread_condattr_setclock(&condAttr, CLOCK_MONOTONIC);
+    int condErr = pthread_cond_init(&provider->frameDeliverCond, &condAttr);
+    pthread_condattr_destroy(&condAttr);
+    if (condErr) {
         syslog(LOG_ERR,
                "%s: Unable to initialize condition variable: %s",
                __func__,
@@ -140,6 +146,9 @@ createImgProvider(unsigned int w, unsigned int h, unsigned int numFrames, VdoFor
     return provider;
 
 errorExit:
+    if (!provider) {
+        return NULL;
+    }
     if (mtxInitialized) {
         pthread_mutex_destroy(&provider->frameMutex);
     }
@@ -269,7 +278,7 @@ bool chooseStreamResolution(unsigned int reqWidth,
     // for creating the stream. If that info for some reason was empty we
     // fall back to trying to create a stream with client-supplied w/h.
     *chosenWidth = reqWidth;
-    *chosenWidth = reqHeight;
+    *chosenHeight = reqHeight;
     if (bestResolutionIdx >= 0) {
         *chosenWidth  = set->resolutions[bestResolutionIdx].width;
         *chosenHeight = set->resolutions[bestResolutionIdx].height;
@@ -324,6 +333,9 @@ bool createStream(ImgProvider_t* provider, unsigned int w, unsigned int h) {
         goto errorExit;
     }
 
+    // Set before anything can fail below, so cleanup can release it.
+    provider->vdoStream = vdoStream;
+
     if (!allocateVdoBuffers(provider, vdoStream)) {
         syslog(LOG_ERR, "%s: Failed setting up VDO buffers!", __func__);
         goto errorExit;
@@ -337,8 +349,6 @@ bool createStream(ImgProvider_t* provider, unsigned int w, unsigned int h) {
                (error != NULL) ? error->message : "N/A");
         goto errorExit;
     }
-
-    provider->vdoStream = vdoStream;
 
     ret = true;
 
@@ -365,15 +375,23 @@ static void releaseVdoBuffers(ImgProvider_t* provider) {
             vdo_stream_buffer_unref(provider->vdoStream, &provider->vdoBuffers[i], NULL);
         }
     }
+    g_clear_object(&provider->vdoStream);
 }
 
 VdoBuffer* getLastFrameBlocking(ImgProvider_t* provider) {
     VdoBuffer* returnBuf = NULL;
     pthread_mutex_lock(&provider->frameMutex);
 
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += FRAME_TIMEOUT_SECONDS;
     while (g_queue_get_length(provider->deliveredFrames) < 1) {
-        if (pthread_cond_wait(&provider->frameDeliverCond, &provider->frameMutex)) {
-            syslog(LOG_ERR, "%s: Failed to wait on condition: %s", __func__, strerror(errno));
+        if (provider->failed) {
+            goto errorExit;
+        }
+        int err = pthread_cond_timedwait(&provider->frameDeliverCond, &provider->frameMutex, &deadline);
+        if (err && g_queue_get_length(provider->deliveredFrames) < 1) {
+            syslog(LOG_ERR, "%s: No frame from vdo: %s", __func__, strerror(err));
             goto errorExit;
         }
     }
@@ -403,13 +421,27 @@ static void* threadEntry(void* data) {
         VdoBuffer* newBuffer = vdo_stream_get_buffer(provider->vdoStream, &error);
 
         if (!newBuffer) {
-            // Fail but we continue anyway hoping for the best.
-            syslog(LOG_WARNING,
-                   "%s: Failed fetching frame from vdo: %s",
-                   __func__,
-                   (error != NULL) ? error->message : "N/A");
+            // Only "no data" is worth retrying. After any other error VDO
+            // needs the stream set up from scratch, which means restarting
+            // the app: retrying here spun without a pause and filled syslog
+            // while the main loop waited for a frame that never came.
+            bool transient = error && g_error_matches(error, VDO_ERROR, VDO_ERROR_NO_DATA);
+            if (!transient && !provider->shutDown) {
+                syslog(LOG_ERR,
+                       "%s: vdo stream failed: %s",
+                       __func__,
+                       (error != NULL) ? error->message : "N/A");
+            }
             g_clear_error(&error);
-            continue;
+            if (transient) {
+                g_usleep(20 * 1000);
+                continue;
+            }
+            pthread_mutex_lock(&provider->frameMutex);
+            provider->failed = true;
+            pthread_cond_signal(&provider->frameDeliverCond);
+            pthread_mutex_unlock(&provider->frameMutex);
+            break;
         }
         pthread_mutex_lock(&provider->frameMutex);
 

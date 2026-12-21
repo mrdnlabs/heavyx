@@ -228,6 +228,7 @@
                         <div class="d-flex justify-content-end gap-2">
                             <button id="save-description-btn" class="btn btn-outline-primary">Save Description</button>
                             <button id="save-model-btn" class="btn btn-primary">Save And Restart</button>
+                            <button type="button" id="restore-model-btn" class="btn btn-outline-secondary" style="display:none">Restore built-in model</button>
                         </div>
                     </div>
                 </div>
@@ -317,10 +318,11 @@
 
         function renderModelInfo(info) {
             var isCustom = info.customModel;
+            $('#restore-model-btn').toggle(!!(info.customModel || info.customLabels));
             if (isCustom) {
                 $('#info-model-source').html('<span style="background:#dbeafe;color:#1d4ed8;padding:2px 10px;border-radius:999px;font-size:.85rem;font-weight:600">Custom Model</span>');
             } else {
-                $('#info-model-source').html('<span style="background:#d1fae5;color:#065f46;padding:2px 10px;border-radius:999px;font-size:.85rem;font-weight:600">Built-in COCO Model</span>');
+                $('#info-model-source').html('<span style="background:#d1fae5;color:#065f46;padding:2px 10px;border-radius:999px;font-size:.85rem;font-weight:600">Built-in Model</span>');
             }
             $('#info-input').text((info.modelWidth || '?') + ' x ' + (info.modelHeight || '?'));
             $('#info-video').text((info.videoWidth || '?') + ' x ' + (info.videoHeight || '?'));
@@ -382,7 +384,7 @@
                 data: JSON.stringify(payload),
                 success: function (message) {
                     showToast(String(message || 'Saved successfully.'), 'success');
-                    if (payload.tflite_b64 || payload.labels_content) {
+                    if (payload.tflite_b64 || payload.labels_content || payload.restore_builtin) {
                         waitForRestart();
                     }
                 },
@@ -400,17 +402,23 @@
                     dataType: 'json',
                     cache: false,
                     timeout: 2500,
-                    success: function () {
-                        location.reload();
+                    success: function (data) {
+                        // It answers before the model has loaded
+                        if (data.model) location.reload(); else setTimeout(poll, 3000);
                     },
                     error: function () {
                         setTimeout(poll, 1500);
                     }
                 });
-            }, 1500);
+            }, 5000);
         }
 
         $(function () {
+            $('#restore-model-btn').on('click', function () {
+                if (confirm('Delete the uploaded model and labels and go back to the ones that came with the app? The app restarts.'))
+                    saveModel({ restore_builtin: true });
+            });
+
             setupDrop('tflite-zone', 'tflite-input', '.tflite', function (file) {
                 readAsBase64(file, function (data) {
                     tfliteB64 = data;

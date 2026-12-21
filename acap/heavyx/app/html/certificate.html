@@ -230,8 +230,9 @@ $("#saveCert").click(function() {
     if (!validateCertificate(data)) return;
     var jsonData = JSON.stringify({type: "cert",pem: data});
     $.ajax({
-        type: "GET",
-        url: "certs?json=" + encodeURI(jsonData),
+        type: "POST",
+        url: "certs",
+        data: jsonData,
         contentType: 'application/json',
         success: function(response) {
             $('#certModal').modal('hide');
@@ -259,8 +260,9 @@ $("#saveKey").click(function() {
     }
     
     $.ajax({
-        type: "GET",
-        url: "certs?json=" + encodeURI(JSON.stringify(payload)),
+        type: "POST",
+        url: "certs",
+        data: JSON.stringify(payload),
         contentType: 'application/json',
         success: function(response) {
             $('#keyModal').modal('hide');
@@ -276,8 +278,9 @@ $("#saveCA").click(function() {
     var data = $('#ca').val();
     if (!validateCertificate(data)) return;
     $.ajax({
-        type: "GET",
-        url: "certs?type=ca&pem=" + encodeURI(data),
+        type: "POST",
+        url: "certs",
+        data: JSON.stringify({type: "ca", pem: data}),
         contentType: 'application/json',
         success: function(response) {
             $('#caModal').modal('hide');
@@ -304,16 +307,8 @@ function validateCertificate(data) {
 }
 
 function validatePrivateKey(data) {
-    if (data.length < 500) {
-        alert("Key data too short");
-        return false;
-    }
-	var valid = false;
-
-    if (data.search("-----BEGIN RSA PRIVATE KEY-----") >= 0 && data.search("-----END RSA PRIVATE KEY-----") >= 0)
-		valid = true;
-    if (data.search("-----BEGIN PRIVATE KEY-----") >= 0 && data.search("-----END PRIVATE KEY-----") >= 0)
-		valid = true;
+    // RSA, EC and PKCS#8, encrypted or not
+    var valid = /-----BEGIN (RSA |EC |ENCRYPTED )?PRIVATE KEY-----[\s\S]+-----END (RSA |EC |ENCRYPTED )?PRIVATE KEY-----/.test(data);
 
 	if(!valid){
         alert("Not a valid private key PEM");

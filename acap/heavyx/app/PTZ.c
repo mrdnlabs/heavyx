@@ -60,19 +60,22 @@ static int latest_n = 0;
 static gint64 latest_ts = 0;
 static int feed_model_w = 640, feed_model_h = 640;
 
-static int ptz_supported = 0;
+static volatile int ptz_supported = 0;   /* set by the sender thread if the first probe fails */
 static guint tick_source = 0;
 static cJSON *g_settings = NULL;  /* main.c's settings object (not owned) */
 
 static char sticky[64] = "";
-static time_t sticky_since = 0, last_seen = 0;
+/* All in seconds on the monotonic clock. They were wall-clock times, so when
+ * NTP stepped the clock back the camera stopped zooming until it caught up,
+ * and a step forward looked like a long loss and parked it. */
+static double sticky_since = 0, last_seen = 0;
 static int tracking_state = 0;
 /* Gradual loss widening: how many steps we have taken and when the last one
  * went out, so each step gets a full lossZoomoutSeconds to recover first. */
 static int    zoomout_steps = 0;
-static time_t last_zoomout_at = 0;
-static time_t last_edge_zoom_at = 0;
-static time_t last_zoom_at = 0;
+static double last_zoomout_at = -1e9;
+static double last_edge_zoom_at = -1e9;
+static double last_zoom_at = -1e9;
 static char   last_cmd_str[64] = "none";
 /* Serialised copy of the priority list as last published to status, so the
  * tick can skip republishing (and allocating) when nothing has changed. */
@@ -129,7 +132,7 @@ static int priority_rank(const char *label) {
  * called only from here (the PTZ support probe runs before this starts), so
  * it still only ever runs on one thread. */
 static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  cmd_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  cmd_cond;     /* monotonic, set up in ptz_sender_start */
 static char            cmd_pending[256];
 static int             cmd_has = 0;
 static pthread_t       cmd_thread;
@@ -165,6 +168,8 @@ static char   hold_pub_reason[48] = "";
 static pthread_mutex_t pos_lock = PTHREAD_MUTEX_INITIALIZER;
 static double  pos_pan = 0, pos_tilt = 0, pos_zoom = 0;
 static int     pos_valid = 0;
+#define POS_MAX_AGE_US (3 * G_USEC_PER_SEC)   /* polled at ~2 Hz */
+#define WIDE_ZOOM 50                          /* 1 is full wide, out of 9999 */
 static gint64  pos_ts = 0;
 static unsigned pos_seq = 0;   /* bumps per sample; manual-move detection */
 
@@ -192,8 +197,35 @@ static void ptz_poll_position(void) {
     free(r);
 }
 
+/* The newest position, or 0 when there is none recent enough to act on. */
+static int position(double *pan, double *tilt, double *zoom) {
+    pthread_mutex_lock(&pos_lock);
+    int ok = pos_valid && g_get_monotonic_time() - pos_ts < POS_MAX_AGE_US;
+    *pan = pos_pan; *tilt = pos_tilt; *zoom = pos_zoom;
+    pthread_mutex_unlock(&pos_lock);
+    return ok;
+}
+
+/* mechanical-PTZ probe, verified against real devices:
+ *   P3408-VE fixed dome:  PTZ=yes, DigitalPTZ=yes  -> NOT supported
+ *   Q6355-LE real PTZ:    PTZ=yes, DigitalPTZ=no   -> supported
+ * DigitalPTZ=yes means the "PTZ" is digital crop emulation.
+ * Returns 0 if the camera did not answer, which happens when the app starts
+ * before the web server at boot. */
+static int ptz_probe(void) {
+    char *r = ACAP_VAPIX_Get("param.cgi?action=list&group=Properties.PTZ");
+    if (!r) return 0;
+    ptz_supported = strstr(r, ".PTZ.PTZ=yes") != NULL &&
+                    strstr(r, ".DigitalPTZ=yes") == NULL;
+    free(r);
+    ACAP_STATUS_SetBool("ptz", "supported", ptz_supported);
+    return 1;
+}
+static int probed = 0;
+
 static void *ptz_sender_main(void *arg) {
     (void)arg;
+    gint64 next_probe = 0;
     for (;;) {
         char local[256];
         int have_cmd = 0;
@@ -202,7 +234,7 @@ static void *ptz_sender_main(void *arg) {
             /* Timed, so an idle sender still refreshes the position cache
              * roughly once a second instead of sleeping until a command. */
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 500L * 1000 * 1000;   /* ~2 Hz idle position poll */
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
             if (pthread_cond_timedwait(&cmd_cond, &cmd_lock, &ts) == ETIMEDOUT)
@@ -225,14 +257,27 @@ static void *ptz_sender_main(void *arg) {
             char *r = ACAP_VAPIX_Get(url);
             free(r);
         }
+        if (!probed && g_get_monotonic_time() >= next_probe) {
+            next_probe = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+            probed = ptz_probe();
+            if (probed)
+                syslog(LOG_INFO, "ptz: camera answered, supported=%d", ptz_supported);
+        }
         /* After a move, and on every idle timeout, refresh where we are. */
-        ptz_poll_position();
+        if (ptz_supported)
+            ptz_poll_position();
     }
     return NULL;
 }
 
 static void ptz_sender_start(void) {
     if (cmd_run) return;
+    if (probed && !ptz_supported) return;   /* fixed camera: nothing to send */
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&cmd_cond, &attr);
+    pthread_condattr_destroy(&attr);
     cmd_run = 1;
     if (pthread_create(&cmd_thread, NULL, ptz_sender_main, NULL) != 0) {
         cmd_run = 0;
@@ -357,6 +402,19 @@ static int pan_in_zone(double x, double lo, double hi) {
     return ang_cw(lo, x) <= ang_cw(lo, hi);
 }
 
+/* Would panning in direction ex (> 0 = clockwise) leave the zone? Inside it,
+ * that is being within marg of the edge ahead. Outside it -- the head coasted
+ * over the line, or someone left it there -- only the way back in is open.
+ * Testing the distance to the edge alone let go again the moment it was
+ * crossed, because measured clockwise the edge was then ~360 degrees away. */
+static int pan_blocked(double ex, double pan, double lo, double hi, double marg) {
+    if (hi - lo >= 359.9 || ex == 0) return 0;
+    if (pan_in_zone(pan, lo, hi))
+        return ex > 0 ? ang_cw(pan, hi) <= marg : ang_cw(lo, pan) <= marg;
+    int past_hi = ang_cw(hi, pan) <= ang_cw(pan, lo);
+    return past_hi ? ex > 0 : ex < 0;
+}
+
 static void log_tick(const char *fmt, ...) {
     int max_kb = (int)cfg_num("logMaxKB", 1024);
     if (max_kb <= 0) return;
@@ -389,6 +447,17 @@ static void log_tick(const char *fmt, ...) {
     fflush(log_fp);
 }
 
+/* The log lives on the camera's flash and is flushed per line, so the routine
+ * lines are limited: once a second while tracking, every 10 s while idle.
+ * At the 5 Hz tick rate it was over 20 MB a day, most of it "no target", and
+ * the size cap then left only minutes of history. */
+static int log_due(double now, double every) {
+    static double last = -1e9;
+    if (now - last < every) return 0;
+    last = now;
+    return 1;
+}
+
 /* GET /local/heavyx/tracking[?old=1] â€” stream the JSONL tick log.
  * Read-only (GET side-effect-free per the ACAP standards). */
 static void HTTP_ENDPOINT_tracking(ACAP_HTTP_Response response,
@@ -398,10 +467,11 @@ static void HTTP_ENDPOINT_tracking(ACAP_HTTP_Response response,
         ACAP_HTTP_Respond_Error(response, 405, "GET only");
         return;
     }
-    const char *old = ACAP_HTTP_Request_Param(request, "old");
+    char *old = (char *)ACAP_HTTP_Request_Param(request, "old");
     char path[512];
     snprintf(path, sizeof(path), "%s%s", ACAP_FILE_AppPath(),
              (old && old[0] == '1') ? LOG_PATH_OLD : LOG_PATH);
+    free(old);
     FILE *f = fopen(path, "rb");
     if (!f) {
         ACAP_HTTP_Respond_Error(response, 404, "no tracking log yet");
@@ -409,9 +479,8 @@ static void HTTP_ENDPOINT_tracking(ACAP_HTTP_Response response,
     }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
-    /* HeavyX fix: ACAP_HTTP_Respond_String fails outright on a ~1MB body
-     * ("Response failed" in syslog, empty 200 to the client). The log is
-     * append-only and the recent ticks are what matter, so serve the tail. */
+    /* The log is append-only and the recent ticks are what matter, so serve
+     * the tail. */
     const long TAIL_MAX = 192 * 1024;
     long off = (sz > TAIL_MAX) ? (sz - TAIL_MAX) : 0;
     fseek(f, off, SEEK_SET);
@@ -444,6 +513,10 @@ static void set_tracking(int on, const char *label) {
 }
 
 static int    det_seq = -1, det_hits = 0;
+/* Parking is one command for a move that takes much longer than the usual
+ * "this was us" window; without this it tripped our own manual detection. */
+static gint64 parking_until_us = 0;
+static int    parking_still = 0;
 static double det_pan = 0, det_tilt = 0, det_zoom = 0;
 
 static void enter_manual(gint64 now_us, const char *why, double hold_s) {
@@ -458,9 +531,45 @@ static void enter_manual(gint64 now_us, const char *why, double hold_s) {
         pthread_mutex_lock(&cmd_lock);
         cmd_has = 0;
         pthread_mutex_unlock(&cmd_lock);
-        syslog(LOG_INFO, "ptz: manual control (%s) — steering held %.0fs", why, hold_s);
+        syslog(LOG_INFO, "ptz: manual control (%s) - steering held %.0fs", why, hold_s);
         log_tick("\"event\":\"manual_hold\",\"reason\":\"%s\"", why);
     }
+}
+
+/* When we last asked for movement along each axis (pan, tilt), by direction
+ * (0 = decreasing, 1 = increasing). */
+static gint64 aimed_us[2][2];
+/* Whether the head really turns the way we expect a correction to turn it:
+ * goes up each time it does and down when it does not. A camera mounted upside
+ * down turns the other way, and there the rule below must never apply. */
+static int aim_trust[2];
+#define AIM_TRUST_MAX 10
+#define AIM_TRUST_MIN 5
+
+static void note_aim(double ex, double ey) {
+    gint64 now = g_get_monotonic_time();
+    if (ex != 0) aimed_us[0][ex > 0] = now;
+    if (ey != 0) aimed_us[1][ey < 0] = now;      /* target low -> tilt decreases */
+}
+
+/* Did the head move against everything we asked of this axis recently? That is
+ * what a person panning away from the target looks like: we keep correcting
+ * towards it, so "did we command anything lately" always said the movement was
+ * ours, and we pulled against the joystick for as long as the target was in
+ * view. */
+static int against_us(int axis, double moved, gint64 now_us, gint64 window_us) {
+    if (fabs(moved) <= 0.3) return 0;
+    int up = moved > 0;
+    int same = now_us - aimed_us[axis][up]  <= window_us;
+    int opposite = now_us - aimed_us[axis][!up] <= window_us;
+    if (same == opposite) return 0;              /* both ways, or neither: no telling */
+    if (same) {
+        if (aim_trust[axis] < AIM_TRUST_MAX) aim_trust[axis]++;
+        return 0;
+    }
+    int trusted = aim_trust[axis] >= AIM_TRUST_MIN;
+    if (aim_trust[axis] > -AIM_TRUST_MAX) aim_trust[axis]--;
+    return trusted;
 }
 
 /* Compare the newest position sample with the previous one. Three tests:
@@ -471,8 +580,8 @@ static void enter_manual(gint64 now_us, const char *why, double hold_s) {
  *                                                          so the tail of our own
  *                                                          slow move cannot trip it
  * "Recently" stretches at low speeds because our own moves take longer to
- * finish there. Limitation: while we are actively correcting, our motion
- * masks theirs until our command window lapses (about a second or two). */
+ * finish there. While we are actively correcting, movement in the direction we
+ * are correcting in still passes for ours; against it, see against_us. */
 static void detect_manual(gint64 now_us) {
     pthread_mutex_lock(&pos_lock);
     int pv = pos_valid;
@@ -492,14 +601,26 @@ static void detect_manual(gint64 now_us) {
         double scale = (last_cmd_spd > 0 && last_cmd_spd < 20) ? 20.0 / last_cmd_spd : 1.0;
         gint64 pt_quiet_us = (gint64)(base * scale * G_USEC_PER_SEC);
         gint64 z_quiet_us  = (gint64)((base * scale + 2.0) * G_USEC_PER_SEC);
-        int pt_ours = now_us - last_cmd_us      <= pt_quiet_us;
-        int z_ours  = now_us - last_zoom_cmd_us <= z_quiet_us;
+        if (parking_until_us) {
+            /* over when the head has stopped, or has had ample time */
+            parking_still = (moved_pt || moved_z) ? 0 : parking_still + 1;
+            if (now_us > parking_until_us ||
+                (parking_still >= 4 && now_us - last_cmd_us > pt_quiet_us))
+                parking_until_us = 0;
+        }
+        int pt_ours = parking_until_us || now_us - last_cmd_us      <= pt_quiet_us;
+        int z_ours  = parking_until_us || now_us - last_zoom_cmd_us <= z_quiet_us;
+
+        int against = 0;
+        if (!parking_until_us)
+            against = against_us(0, dpan, now_us, pt_quiet_us) |
+                      against_us(1, dtilt, now_us, pt_quiet_us);
 
         double hold_s = cfg_num("manualHoldSeconds", 60);
         if (moved_z && !z_ours) {
             enter_manual(now_us, "zoom changed", hold_s);
             det_hits = 0;
-        } else if (moved_pt && !pt_ours) {
+        } else if (moved_pt && (!pt_ours || against)) {
             if (++det_hits >= 2) enter_manual(now_us, "pan/tilt moved", hold_s);
         } else {
             det_hits = 0;
@@ -518,8 +639,10 @@ static void HTTP_ENDPOINT_ptzhold(ACAP_HTTP_Response response,
                                   const ACAP_HTTP_Request request) {
     const char *method = ACAP_HTTP_Get_Method(request);
     if (method && strcmp(method, "POST") == 0) {
-        const char *sec = ACAP_HTTP_Request_Param(request, "seconds");
+        char *sec = (char *)ACAP_HTTP_Request_Param(request, "seconds");
         double v = sec ? atof(sec) : 300.0;
+        free(sec);
+        if (!(v >= 0)) v = 0;            /* also catches "nan" */
         if (v < 0) v = 0;
         if (v > 86400) v = 86400;
         pthread_mutex_lock(&hold_lock);
@@ -600,13 +723,9 @@ static gboolean ptz_tick(gpointer data) {
         free(prio_str);
     }
 
-    if (!ptz_supported || !cfg_bool("enabled", 0)) {
-        set_tracking(0, NULL);
-        det_seq = -1;   /* re-baseline: the head may be moved while we are off */
-        return G_SOURCE_CONTINUE;
-    }
-
-    /* ---- manual override: requests first, then detection, then the hold */
+    /* ---- manual override: requests first, then detection, then the hold.
+     * Requests are taken even while steering is off; left pending, one would
+     * take effect whenever steering was next switched on. */
     gint64 now_us = g_get_monotonic_time();
     {
         int pend; double secs;
@@ -622,6 +741,13 @@ static gboolean ptz_tick(gpointer data) {
             }
         }
     }
+
+    if (!ptz_supported || !cfg_bool("enabled", 0)) {
+        set_tracking(0, NULL);
+        det_seq = -1;   /* re-baseline: the head may be moved while we are off */
+        parking_until_us = 0;
+        return G_SOURCE_CONTINUE;
+    }
     detect_manual(now_us);
     if (manual_until_us && now_us < manual_until_us) {
         double rem = (manual_until_us - now_us) / 1e6;
@@ -631,7 +757,7 @@ static gboolean ptz_tick(gpointer data) {
         ACAP_STATUS_SetString("ptz", "manualReason", manual_reason);
         ACAP_STATUS_SetString("ptz", "lastCmd", "none (manual hold)");
         char line[96];
-        snprintf(line, sizeof(line), "HeavyX: MANUAL — resumes in %.0fs", rem);
+        snprintf(line, sizeof(line), "HeavyX: MANUAL - resumes in %.0fs", rem);
         OVERLAY_SetStats(line);
         publish_hold(rem, manual_reason);
         return G_SOURCE_CONTINUE;
@@ -643,14 +769,14 @@ static gboolean ptz_tick(gpointer data) {
         manual_was = 0;
         manual_until_us = 0;
         det_seq = -1; det_hits = 0;
-        last_seen = time(NULL);
+        last_seen = now_us / 1e6;
         ema_init = 0;
         zoomout_steps = 0;
         park_done = 0;
         ACAP_STATUS_SetNumber("ptz", "manualRemaining", 0);
         ACAP_STATUS_SetString("ptz", "manualReason", "");
         publish_hold(0, "");
-        syslog(LOG_INFO, "ptz: manual hold over — steering resumed");
+        syslog(LOG_INFO, "ptz: manual hold over - steering resumed");
         log_tick("\"event\":\"manual_resume\"");
     }
 
@@ -659,7 +785,7 @@ static gboolean ptz_tick(gpointer data) {
     int n = age <= SNAPSHOT_MAX_AGE ? latest_n : 0;
 
     int min_conf = (int)cfg_num("minConfidence", 40);
-    time_t now = time(NULL);
+    double now = now_us / 1e6;
     double sticky_s = cfg_num("stickySeconds", 5);
 
     /* Selection: best by priority rank (tie-break on area), with the sticky
@@ -724,7 +850,7 @@ static gboolean ptz_tick(gpointer data) {
             log_tick("\"event\":\"lost_zoomout\",\"dets\":%d,\"step\":%d", n, zoomout_steps);
             snprintf(last_cmd_str, sizeof(last_cmd_str), "rzoom %d (lost)", step);
         } else {
-            log_tick("\"event\":\"no_target\",\"dets\":%d", n);
+            if (log_due(now, 10)) log_tick("\"event\":\"no_target\",\"dets\":%d", n);
             snprintf(last_cmd_str, sizeof(last_cmd_str), "none (no target)");
         }
 
@@ -740,7 +866,17 @@ static gboolean ptz_tick(gpointer data) {
                 snprintf(p, sizeof(p), "pan=%.2f&tilt=%.2f&zoom=%d",
                          zcfg_num("homePan", 0), zcfg_num("homeTilt", -10),
                          (int)zcfg_num("homeZoom", 1));
+                double cp, ct, cz, dist = 180;
+                if (position(&cp, &ct, &cz)) {
+                    double dp = ang_cw(cp, zcfg_num("homePan", 0));
+                    if (dp > 180) dp = 360 - dp;
+                    dist = fmax(dp, fabs(ct - zcfg_num("homeTilt", -10)));
+                }
+                double spd = fmax(1, fmin(100, cfg_num("moveSpeed", 30)));
                 vapix_ptz(p);
+                /* ~0.06 deg/s per unit of speed, measured; 0.05 to be generous */
+                parking_until_us = now_us + (gint64)((dist / (0.05 * spd) + 5) * G_USEC_PER_SEC);
+                parking_still = 0;
                 park_done = 1;
                 syslog(LOG_INFO, "ptz: no target for %lds â€” parking at home",
                        (long)(now - last_seen));
@@ -759,6 +895,17 @@ static gboolean ptz_tick(gpointer data) {
         OVERLAY_SetStats("HeavyX: searching");
         ema_init = 0;
         return G_SOURCE_CONTINUE;
+    }
+
+    /* The target blinked: something it outranks is in view, but it was there
+     * a moment ago. Single missed frames are routine, and turning to a lower
+     * priority machine for each one swung the camera back and forth. */
+    if (sticky[0] && strcmp(best->label, sticky) != 0 && now - last_seen < 1.0) {
+        int rank = priority_rank(sticky);
+        if (rank >= 0 && rank < best_rank) {
+            ACAP_STATUS_SetString("ptz", "lastCmd", "none (waiting for target)");
+            return G_SOURCE_CONTINUE;
+        }
     }
 
     if (strcmp(best->label, sticky) != 0) {
@@ -819,7 +966,10 @@ static gboolean ptz_tick(gpointer data) {
     double ex_raw = ex, ey_raw = ey;
     double maxdim = ema_w > ema_h ? ema_w : ema_h;
     char cmd[64] = "none";
-    int walled = 0;
+    int wall_x = 0, wall_y = 0;
+    double cp, ct, cz;
+    int pv = position(&cp, &ct, &cz);
+    int at_wide = pv && cz <= WIDE_ZOOM;
 
     /* Soft wall. Verified on the camera: a target right of centre (ex > 0)
      * drives pan UP, and a target below centre (ey > 0) drives tilt DOWN.
@@ -831,25 +981,27 @@ static gboolean ptz_tick(gpointer data) {
      * view exactly the way the old fixed zoom-out did. Here it simply stops,
      * the target walks out of frame, and the normal loss path takes over. */
     if (zone_enabled()) {
-        pthread_mutex_lock(&pos_lock);
-        int    pv = pos_valid;
-        double cp = pos_pan, ct = pos_tilt;
-        pthread_mutex_unlock(&pos_lock);
         if (pv) {
             double pmin = zcfg_num("panMin", -180), pmax = zcfg_num("panMax", 180);
             double tmin = zcfg_num("tiltMin", -90), tmax = zcfg_num("tiltMax", 20);
             double marg = zcfg_num("edgeMargin", 2);
-            if (!(pmax - pmin >= 359.9)) {
-                if (ex > 0 && ang_cw(cp, pmax) <= marg) { ex = 0; walled = 1; }
-                if (ex < 0 && ang_cw(pmin, cp) <= marg) { ex = 0; walled = 1; }
-            }
-            if (ey > 0 && ct - tmin <= marg) { ey = 0; walled = 1; }
-            if (ey < 0 && tmax - ct <= marg) { ey = 0; walled = 1; }
+            wall_x = pan_blocked(ex, cp, pmin, pmax, marg);
+            wall_y = (ey > 0 && ct - tmin <= marg) || (ey < 0 && tmax - ct <= marg);
+        } else {
+            /* Cannot tell where the zone is relative to us: stay put. */
+            wall_x = wall_y = 1;
         }
+        if (wall_x) ex = 0;
+        if (wall_y) ey = 0;
     }
+    int walled = wall_x || wall_y;
 
-    if (edge) {
-        /* Rate-limited: the box can sit against an edge for many ticks, and
+    if (edge && !at_wide) {
+        /* At full wide there is nothing left to zoom out, and what helps is
+         * turning towards the target: this branch used to repeat a zoom-out
+         * that did nothing while a machine sat half out of view.
+         *
+         * Rate-limited: the box can sit against an edge for many ticks, and
          * at the tick rates this version runs that would fire a burst of
          * zoom-outs for what is one event. One step, then wait and look. */
         int    estep     = (int)cfg_num("edgeZoomStep", -500);
@@ -875,6 +1027,7 @@ static gboolean ptz_tick(gpointer data) {
          * slowest band just because its pan component was zeroed. */
         int spd = speed_for_error(hypot(ex_raw, ey_raw));
         vapix_ptz_spd(params, spd);
+        note_aim(ex, ey);
         snprintf(cmd, sizeof(cmd), "center %d,%d @%d%s", px, py, spd,
                  walled ? " (zone edge)" : "");
     } else if (maxdim > margin * ZOOM_HI || maxdim < margin * ZOOM_LO) {
@@ -886,14 +1039,26 @@ static gboolean ptz_tick(gpointer data) {
             double factor = sqrt(margin / (maxdim > 0.001 ? maxdim : 0.001));
             if (factor > ZOOM_STEP_MAX) factor = ZOOM_STEP_MAX;
             if (factor < ZOOM_STEP_MIN) factor = ZOOM_STEP_MIN;
-            char params[128];
-            snprintf(params, sizeof(params),
-                     "areazoom=%d,%d,%d&imagewidth=%d&imageheight=%d",
-                     (int)(ema_cx * vw), (int)(ema_cy * vh),
-                     (int)(factor * 100), vw, vh);
-            vapix_ptz(params);
-            last_zoom_at = now;
-            snprintf(cmd, sizeof(cmd), "areazoom %.2f", factor);
+            /* areazoom also centres on the point it is given, which walked the
+             * head straight through the wall. On a walled axis zoom about the
+             * middle of the picture instead, and only as far in as keeps the
+             * off-centre target in view: losing it would start the widening. */
+            if (wall_x) factor = fmin(factor, 0.47 / (fabs(ex_raw) + ema_w / 2 + 0.001));
+            if (wall_y) factor = fmin(factor, 0.47 / (fabs(ey_raw) + ema_h / 2 + 0.001));
+            int zoom_in = maxdim < margin * ZOOM_LO;
+            if (zoom_in ? factor < 1.05 : at_wide) {
+                snprintf(cmd, sizeof(cmd), zoom_in ? "none (zone edge)" : "none (full wide)");
+            } else {
+                char params[128];
+                snprintf(params, sizeof(params),
+                         "areazoom=%d,%d,%d&imagewidth=%d&imageheight=%d",
+                         (int)((wall_x ? 0.5 : ema_cx) * vw), (int)((wall_y ? 0.5 : ema_cy) * vh),
+                         (int)(factor * 100), vw, vh);
+                vapix_ptz(params);
+                note_aim(ex, ey);
+                last_zoom_at = now;
+                snprintf(cmd, sizeof(cmd), "areazoom %.2f%s", factor, walled ? " (zone edge)" : "");
+            }
         } else {
             snprintf(cmd, sizeof(cmd), "zoom (waiting)");
         }
@@ -907,7 +1072,7 @@ static gboolean ptz_tick(gpointer data) {
     ACAP_STATUS_SetNumber("ptz", "sizePercent", maxdim * 100);
     ACAP_STATUS_SetString("ptz", "lastCmd", cmd);
 
-    log_tick("\"target\":\"%s\",\"conf\":%d,\"dets\":%d,"
+    if (log_due(now, 1)) log_tick("\"target\":\"%s\",\"conf\":%d,\"dets\":%d,"
              "\"raw\":[%.0f,%.0f,%.0f,%.0f],\"ema\":[%.3f,%.3f,%.3f,%.3f],"
              "\"err\":[%.3f,%.3f],\"maxdim\":%.3f,\"margin\":%.2f,"
              "\"edge\":%d,\"cmd\":\"%s\"",
@@ -963,18 +1128,8 @@ void PTZ_Feed(cJSON *detections, int modelWidth, int modelHeight) {
 int PTZ_Init(cJSON *settings) {
     g_settings = settings;
 
-    /* mechanical-PTZ probe, verified against real devices:
-     *   P3408-VE fixed dome:  PTZ=yes, DigitalPTZ=yes  -> NOT supported
-     *   Q6355-LE real PTZ:    PTZ=yes, DigitalPTZ=no   -> supported
-     * DigitalPTZ=yes means the "PTZ" is digital crop emulation. */
-    ptz_supported = 0;
-    char *r = ACAP_VAPIX_Get("param.cgi?action=list&group=Properties.PTZ");
-    if (r) {
-        int has_ptz = strstr(r, ".PTZ.PTZ=yes") != NULL;
-        int digital = strstr(r, ".DigitalPTZ=yes") != NULL;
-        ptz_supported = has_ptz && !digital;
-        free(r);
-    }
+    /* If the camera does not answer yet, the sender thread keeps asking. */
+    probed = ptz_probe();
     ACAP_STATUS_SetBool("ptz", "supported", ptz_supported);
     ACAP_STATUS_SetString("ptz", "state",
                           ptz_supported ? "disabled" : "unsupported");

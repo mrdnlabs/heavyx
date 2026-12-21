@@ -1,7 +1,7 @@
 {
     "coordinateVersion": 2,
     "confidence": 50,
-    "scaleMode": "balanced",
+    "scaleMode": "letterbox",
     "objectness": 0.25,
     "nms": 0.05,
     "aoi": {

@@ -331,15 +331,20 @@ static void publish_state(int en) {
     ACAP_STATUS_SetString("overlay", "resolution", res);
 }
 
+/* fontconfig needs a writable cache directory before cairo draws any text.
+ * Set at the very start of main: setenv is not safe once other threads, which
+ * may be calling getenv, are running. */
+void OVERLAY_Env(const char *package) {
+    char cache[256];
+    snprintf(cache, sizeof(cache), "/usr/local/packages/%s/localdata", package);
+    setenv("XDG_CACHE_HOME", cache, 1);
+}
+
 static int backend_init(void) {
     if (backend_ready) return 0;
-    /* fontconfig cache location must exist before axoverlay/cairo text */
-    char cache[256];
-    snprintf(cache, sizeof(cache), "%slocaldata", ACAP_FILE_AppPath());
-    setenv("XDG_CACHE_HOME", cache, 1);
 
     if (!axoverlay_is_backend_supported(AXOVERLAY_CAIRO_IMAGE_BACKEND)) {
-        syslog(LOG_WARNING, "axoverlay cairo backend unsupported — no overlay");
+        syslog(LOG_WARNING, "axoverlay cairo backend unsupported - no overlay");
         return -1;
     }
     GError *err = NULL;
@@ -430,7 +435,7 @@ int OVERLAY_Init(cJSON *settings) {
     burn_w = w; burn_h = h;
     overlay_enabled = en;
     if (en) overlay_start();
-    else syslog(LOG_INFO, "overlay: burn-in off (default) — boxes in web UI only");
+    else syslog(LOG_INFO, "overlay: burn-in off (default) - boxes in web UI only");
     publish_state(en);
     return 0;
 }
@@ -478,7 +483,7 @@ void OVERLAY_Update(cJSON *detections, int modelWidth, int modelHeight) {
     GError *err = NULL;
     axoverlay_redraw(&err);
     if (err) {
-        /* overlayd may be restarting — transient, never fatal */
+        /* overlayd may be restarting - transient, never fatal */
         static int logged = 0;
         if (logged++ < 5)
             syslog(LOG_WARNING, "axoverlay_redraw: %s", err->message);

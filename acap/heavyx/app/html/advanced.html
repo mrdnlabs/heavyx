@@ -253,7 +253,7 @@
             <div class="card-body">
                 <div class="alert alert-info py-2 px-3 mb-3 small">
                     <strong>Dataset collection for model fine-tuning.</strong>
-                    While a detection event is active, full-frame JPEG images and matching YOLO-format label files are saved to the SD card. Download the archive and add the images to your training dataset to fine-tune the model for your specific environment.
+                    Full-frame JPEG images and matching YOLO-format label files are saved to the SD card: at the interval below while something is detected, less often when nothing is, and at the night interval in IR mode. The labels are the model's own guesses, so review them before training. Download the archive and add the images to your training dataset to fine-tune the model for your specific environment.
                 </div>
                 <div class="row mb-3 align-items-center">
                     <label for="sd_capture_enabled" class="col-sm-4 col-form-label setting-label">Enable</label>
@@ -309,6 +309,7 @@
                 <div class="row mt-2">
                     <div class="col-sm-10">
                         <div id="sd_status_msg" class="small text-muted"></div>
+                        <div id="sd_error" class="small text-danger"></div>
                     </div>
                 </div>
             </div>
@@ -346,7 +347,7 @@ $(document).ready(function() {
             document.title = App.manifest.acapPackageConf.setup.friendlyName;
             $(".acapName").html(App.manifest.acapPackageConf.setup.friendlyName);
             $("#model_status").text("Status: " + App.status.model.status);
-            createLabelCheckboxes(App.model.labels, App.settings.ignore);
+            createLabelCheckboxes(App.model ? App.model.labels : [], App.settings.ignore || []);
             $("#prioritize").val(App.settings.prioritize || "accuracy");
             $("#minEventDuration").val(App.settings.minEventDuration);
 
@@ -361,27 +362,27 @@ $(document).ready(function() {
             $('#errorModal').modal('show');
         }
     });
-    setInterval( function(){
-        $.ajax({type: "GET",url: 'status',dataType: 'json',cache: false,
+    (function poll(){
+        $.ajax({type: "GET",url: 'status',dataType: 'json',cache: false,timeout: 15000,
             success: function( data ) {
                 $("#model_status").text("Status: " + data.model.status);
                 updateSdCount(data.sd_capture ? data.sd_capture.count : null);
                 if (data.sd_capture && data.sd_capture.night !== undefined)
                     $('#sd_night_state').text(data.sd_capture.night ? 'night (IR)' : 'day');
+                var problem = data.sd_capture && data.sd_capture.error;
+                $('#sd_error').text(problem ? 'Not saving: ' + problem : '');
             },
-            error(){
+            error: function(){
                 $("#model_status").text("Status: No response");
-            }
+            },
+            complete: function(){ setTimeout(poll, 1000); }
         });
-    },300);
+    })();
 
-    // A settings POST replaces the whole sd_capture object, so always send it
-    // complete -- posting only the changed keys wiped idleInterval/maxImages.
+    // Only the changed keys: the app merges them into its settings.
     function postSdCapture(changes) {
-        var sdc = Object.assign({}, App.settings.sd_capture || {}, changes);
-        App.settings.sd_capture = sdc;
-        $.ajax({ type: "POST", url: "settings", contentType: 'application/json',
-            data: JSON.stringify({ sd_capture: sdc }) });
+        App.settings.sd_capture = Object.assign({}, App.settings.sd_capture, changes);
+        postSettings({ sd_capture: changes });
     }
     $('#sd_capture_enabled').change(function() {
         postSdCapture({ enabled: this.checked });
@@ -393,18 +394,36 @@ $(document).ready(function() {
         postSdCapture({ nightInterval: parseInt($(this).val()) });
     });
 
-    $('#sd_download_btn').click(function() {
-        var btn = $(this);
-        btn.prop('disabled', true).text('Downloading…');
-        $('#sd_status_msg').text('');
-        // Use a temporary anchor to trigger download
-        var a = document.createElement('a');
-        a.href = 'sd_download';
-        a.download = 'heavyx_export.tar';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(function() { btn.prop('disabled', false).text('Download Archive'); }, 3000);
+    // In parts of 500 images. The app answers one request at a time, so one
+    // download of a full card kept every other page, and the pause-steering
+    // call, waiting until it was done.
+    $('#sd_download_btn').click(async function() {
+        var btn = $(this).prop('disabled', true), msg = $('#sd_status_msg');
+        var after = '', part = 1, saved = 0;
+        try {
+            for (;;) {
+                btn.text('Downloading part ' + part + '…');
+                var r = await fetch('sd_download?count=500&after=' + encodeURIComponent(after), { credentials: 'same-origin' });
+                if (!r.ok) throw new Error('the app answered ' + r.status);
+                var images = +r.headers.get('X-HeavyX-Images'), left = +r.headers.get('X-HeavyX-Remaining');
+                if (!images) break;
+                after = r.headers.get('X-HeavyX-Last');
+                var url = URL.createObjectURL(await r.blob());
+                var a = document.createElement('a');
+                a.href = url;
+                a.download = 'heavyx_export_' + String(part).padStart(3, '0') + '.tar';
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(URL.revokeObjectURL, 60000, url);
+                saved += images;
+                msg.text(saved + ' images downloaded, ' + left + ' to go');
+                if (!left) break;
+                part++;
+            }
+            msg.text(saved ? saved + ' images downloaded in ' + part + (part > 1 ? ' parts. Unpack them all into the same folder.' : ' part.') : 'No captures on the SD card.');
+        } catch (e) {
+            msg.text('Download stopped after ' + saved + ' images: ' + e.message + '. For large sets use scripts/fetch_captures.py, which can resume.');
+        }
+        btn.prop('disabled', false).text('Download Archive');
     });
 
     $('#sd_clear_btn').click(function() {
@@ -418,7 +437,7 @@ $(document).ready(function() {
                 $('#sd_status_msg').text('Cleared.');
             },
             error: function(xhr) {
-                $('#sd_status_msg').text('Error: ' + xhr.statusText);
+                $('#sd_status_msg').text('Error: ' + (xhr.responseText || xhr.statusText));
             },
             complete: function() {
                 btn.prop('disabled', false).text('Clear All');
@@ -426,6 +445,10 @@ $(document).ready(function() {
         });
     });
 });
+function postSettings(changes) {
+    $.ajax({ type: "POST", url: "settings", contentType: 'application/json', data: JSON.stringify(changes),
+        error: function(xhr) { alert('Not saved: ' + (xhr.responseText || 'the app did not answer')); } });
+}
 function updateSdCount(count) {
     if (count === null || count === undefined) { $('#sd_image_count').text('—'); return; }
     var max = (App && App.settings.sd_capture && App.settings.sd_capture.maxImages) || 20000;
@@ -445,45 +468,34 @@ function createLabelCheckboxes(labels, ignoreList) {
         const col = $(`
             <div class="col-12 col-sm-6 col-md-4 col-lg-3">
                 <div class="form-check">
-                    <input type="checkbox" class="form-check-input label-checkbox" id="label-${i}" data-label="${label}"${isChecked ? ' checked' : ''}>
-                    <label class="form-check-label" for="label-${i}">${label}</label>
+                    <input type="checkbox" class="form-check-input label-checkbox" id="label-${i}"${isChecked ? ' checked' : ''}>
+                    <label class="form-check-label" for="label-${i}"></label>
                 </div>
             </div>
         `);
+        col.find('label').text(label);
+        col.find('input').data('label', label);
         grid.append(col);
     }
     $('.label-checkbox').change(function() {
-        const label = $(this).data('label');
-        if (this.checked) {
-            App.settings.ignore = App.settings.ignore.filter(item => item !== label);
-        } else {
-            if (!App.settings.ignore.includes(label)) {
-                App.settings.ignore.push(label);
-            }
-        }
-        $.ajax({
-            type: "POST",
-            url: "settings",
-            contentType: 'application/json',
-            data: JSON.stringify({ "ignore": App.settings.ignore }),
+        const label = $(this).data('label'), show = this.checked;
+        // Start from the current list, which another page may have changed
+        $.ajax({ type: "GET", url: "settings", dataType: 'json', cache: false,
+            success: function(current) {
+                const list = (current.ignore || []).filter(item => item !== label);
+                if (!show) list.push(label);
+                App.settings.ignore = list;
+                postSettings({ ignore: list });
+            },
+            error: function() { alert('Not saved: the app did not answer'); }
         });
     });
 }
 $('#minEventDuration').change(function() {
-    $.ajax({
-        type: "POST",
-        url: "settings",
-        contentType: 'application/json',
-        data: JSON.stringify({ "minEventDuration": parseInt($(this).val()) }),
-    });
+    postSettings({ minEventDuration: parseInt($(this).val()) });
 });
 $('#prioritize').change(function() {
-    $.ajax({
-        type: "POST",
-        url: "settings",
-        contentType: 'application/json',
-        data: JSON.stringify({ "prioritize": $(this).val() }),
-    });
+    postSettings({ prioritize: $(this).val() });
 });
 </script>
 </body>

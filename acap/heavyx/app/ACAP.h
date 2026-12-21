@@ -62,6 +62,9 @@ const char* ACAP_Name(void);
 int 		ACAP_Set_Config(const char* service, cJSON* serviceSettings);
 cJSON* 		ACAP_Get_Config(const char* service);
 void		ACAP_Cleanup(void);
+// Runs fn(data) on the GLib main loop and waits for it to finish. For the HTTP
+// thread, which must not change settings itself. Returns 0 if it did not run.
+int 		ACAP_Run_On_Main(void (*fn)(void*), void* data);
 
 /*-----------------------------------------------------
  * HTTP Functions
@@ -112,6 +115,7 @@ int 		ACAP_FILE_Delete(const char* filepath);
 cJSON* 		ACAP_FILE_Read(const char* filepath);
 int 		ACAP_FILE_Write(const char* filepath, cJSON* object);
 int 		ACAP_FILE_WriteData(const char* filepath, const char* data);
+int 		ACAP_FILE_WriteBinary(const char* filepath, const void* data, size_t length);
 int 		ACAP_FILE_Exists(const char* filepath);
 
 /*-----------------------------------------------------

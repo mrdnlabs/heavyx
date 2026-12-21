@@ -11,7 +11,7 @@ so re-running after an interruption (or days later) fetches only what is new.
 Only images/<digits>.jpg and labels/<digits>.txt are written; anything else
 in the archive is ignored.
 
-  HEAVYX_PASS=... python -I scripts/fetch_captures.py --camera 100.117.222.73 \\
+  HEAVYX_PASS=... python -I scripts/fetch_captures.py --camera <camera-ip> \\
       --out captures/2026-10-21_site [--after 1792506330419] [--batch 300]
 """
 import argparse, getpass, os, re, sys, tarfile, time, urllib.request
@@ -35,15 +35,17 @@ def heavyx_version(op, camera):
 
 def newest_local(out):
     d = os.path.join(out, "images")
-    stems = [f[:-4] for f in os.listdir(d) if f.endswith(".jpg")] if os.path.isdir(d) else []
-    return max(stems, default="")
+    stems = sorted(f[:-4] for f in os.listdir(d) if f.endswith(".jpg")) if os.path.isdir(d) else []
+    # One back from the newest: an interrupted run may have written that image
+    # but not its label yet, and a frame without a label trains as "nothing here".
+    return stems[-2] if len(stems) > 1 else ""
 
 
 def fetch_batch(op, camera, after, count, out):
     url = f"http://{camera}/local/heavyx/sd_download?count={count}"
     if after:
         url += f"&after={after}"
-    t0, written = time.time(), 0
+    t0, written, images = time.time(), 0, 0
     with op.open(url, timeout=120) as resp:
         h = resp.headers
         if h.get("X-HeavyX-Last") is None:
@@ -59,6 +61,11 @@ def fetch_batch(op, camera, after, count, out):
                         f.write(chunk)
                 os.replace(dst + ".part", dst)
                 written += m.size
+                images += m.name.startswith("images/")
+    # A connection cut between two files looks like a normal end of archive
+    if images != int(h["X-HeavyX-Images"]):
+        raise SystemExit(f"batch cut short: {images} of {h['X-HeavyX-Images']} images arrived. "
+                         "Run the same command again to resume.")
     return (int(h["X-HeavyX-Images"]), int(h["X-HeavyX-Remaining"]),
             h["X-HeavyX-Last"], int(h["X-HeavyX-Total"]), written, time.time() - t0)
 

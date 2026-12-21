@@ -122,9 +122,12 @@ background:#0a0a0a;transition:left .2s}
     </div>
     <div style="display:flex;gap:8px;flex:none">
       <button class="smallbtn" onclick="restartApp()">RESTART APP</button>
-      <a class="ghostbtn" href="about.html" style="display:inline-block">VIEW LOG</a>
+      <a class="ghostbtn" href="/axis-cgi/admin/systemlog.cgi?appname=heavyx" target="_blank" style="display:inline-block">VIEW LOG</a>
     </div>
   </div>
+
+  <div id="notice" class="mono" role="alert" style="display:none;position:absolute;top:18px;left:50%;transform:translateX(-50%);
+       z-index:60;background:rgba(7,7,7,.94);border:1px solid var(--fail);color:#f5d9d4;padding:10px 14px;font-size:11px;max-width:80%"></div>
 
   <div id="aoibar" style="display:none;position:absolute;top:18px;left:50%;transform:translateX(-50%);
        z-index:40;background:rgba(7,7,7,.9);border:1px solid var(--accent);padding:10px 14px;
@@ -179,7 +182,7 @@ background:#0a0a0a;transition:left .2s}
       <div class="row">
         <div>
           <div style="font:600 12px 'Archivo',sans-serif;letter-spacing:.04em">Camera steering</div>
-          <div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">step mode · 1 Hz · VAPIX center</div>
+          <div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">step mode · VAPIX center</div>
         </div>
         <button class="toggle" id="steerToggle" onclick="toggleSteering()"><div class="knob"></div></button>
       </div>
@@ -204,7 +207,7 @@ background:#0a0a0a;transition:left .2s}
           <input type="range" id="speedRange" min="1" max="100" value="30" style="margin-top:10px">
           <div class="mono" style="font-size:10px;line-height:1.6;color:var(--muted);margin-top:6px">How fast the head physically pans and tilts: 100 is the camera's full rate (~7&deg;/s), 10 is about 0.6&deg;/s. Slow machinery is tracked perfectly well at a low speed and looks far smoother. Try this before changing approach/step.</div>
           <div class="mono" id="speedZones" style="font-size:10px;line-height:1.7;color:var(--muted);margin-top:8px"></div>
-          <div class="mono" style="font-size:10px;line-height:1.6;color:var(--dim);margin-top:4px">Speed scales with how far off centre the target is, so fine tracking stays gentle while a big recovery slew still moves. This slider sets the ceiling; the bands are percentages of it (tune them under ADVANCED).</div>
+          <div class="mono" style="font-size:10px;line-height:1.6;color:var(--dim);margin-top:4px">Speed scales with how far off centre the target is, so fine tracking stays gentle while a big recovery slew still moves. This slider sets the ceiling; the bands are percentages of it.</div>
         </div>
         <div style="padding:14px 0;border-bottom:1px solid var(--line2)">
           <div style="display:flex;justify-content:space-between;align-items:center">
@@ -394,27 +397,57 @@ function modelToPctPoint(x, y) {
 }
 
 /* ============ http ============ */
+function request(url, options) {             /* fetch that gives up after 15 s */
+  var ctl = new AbortController();
+  var timer = setTimeout(function () { ctl.abort(); }, 15000);
+  options = Object.assign({ credentials: "same-origin", signal: ctl.signal }, options);
+  return fetch(url, options).finally(function () { clearTimeout(timer); });
+}
 function jget(url) {
-  return fetch(url, { credentials: "same-origin" }).then(function (r) {
+  return request(url).then(function (r) {
     if (!r.ok) throw new Error(r.status); return r.json();
   });
 }
+var noticeTimer = 0;
+function notice(text) {
+  var el = $("notice");
+  el.textContent = text; el.style.display = "block";
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(function () { el.style.display = "none"; }, 6000);
+}
+/* Resolves to true or false; a failure is always shown. */
+function send(url, options, what) {
+  return request(url, options).then(function (r) {
+    if (r.ok) return true;
+    return r.text().then(function (t) {
+      notice(what + " failed: " + (t || r.status)); return false;
+    });
+  }).catch(function () { notice(what + " failed: the app did not answer"); return false; });
+}
 function saveSettings(partial) {
-  return fetch("settings", { method: "POST", credentials: "same-origin",
+  return send("settings", { method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(partial) });
+    body: JSON.stringify(partial) }, "Saving");
 }
-/* always POST the complete ptz object (guards shallow-merge semantics) */
-function savePtz(mut) {
-  var p = JSON.parse(JSON.stringify((S.settings && S.settings.ptz) || {}));
-  mut(p);
-  S.settings.ptz = p;
-  return saveSettings({ ptz: p });
+/* Posts only the values that changed. The app merges them into its settings,
+   so a page left open for hours cannot bring back old values -- it used to
+   post its whole copy, and moving a slider could switch steering back on. */
+function saveGroup(name, mut) {
+  var before = (S.settings && S.settings[name]) || {};
+  var after = JSON.parse(JSON.stringify(before)), changed = {}, n = 0;
+  mut(after);
+  Object.keys(after).forEach(function (k) {
+    if (JSON.stringify(after[k]) !== JSON.stringify(before[k])) { changed[k] = after[k]; n++; }
+  });
+  S.settings[name] = after;
+  var body = {}; body[name] = changed;
+  return n ? saveSettings(body) : Promise.resolve(true);
 }
+function savePtz(mut) { return saveGroup("ptz", mut); }
 /* Manual override. Pause/resume go through the ptzhold endpoint (POST), the
    same one a VMS button or an Axis event rule can call. */
 function ptzHold(seconds) {
-  return fetch("ptzhold?seconds=" + seconds, { method: "POST", credentials: "same-origin" });
+  return send("ptzhold?seconds=" + seconds, { method: "POST" }, seconds ? "Pausing" : "Resuming");
 }
 function renderManual() {
   var p = (S.settings && S.settings.ptz) || {};
@@ -432,14 +465,11 @@ function renderManualState(ptz) {
     el.style.color = "var(--dim)";
   }
 }
-/* Burn-in. Whole overlay object every time, for the same replace-not-merge
-   reason as ptz/ptz_zone. The app reconciles it live -- no restart. */
+/* Burn-in. The app picks the change up live -- no restart. */
 function saveOverlay(mut) {
-  var o = JSON.parse(JSON.stringify((S.settings && S.settings.overlay) || {}));
-  mut(o);
-  S.settings.overlay = o;
+  var done = saveGroup("overlay", mut);
   renderBurn();
-  return saveSettings({ overlay: o });
+  return done;
 }
 function renderBurn() {
   var o = (S.settings && S.settings.overlay) || {};
@@ -488,15 +518,10 @@ function renderBurnState(ov) {
   el.textContent = txt;
   el.style.color = st === "failed" ? "var(--fail)" : "var(--dim)";
 }
-/* Sends the WHOLE ptz_zone object every time, on purpose: a settings POST
-   replaces a nested object rather than merging into it, so posting a subset
-   silently deletes the keys left out. */
 function saveZone(mut) {
-  var z = JSON.parse(JSON.stringify((S.settings && S.settings.ptz_zone) || {}));
-  mut(z);
-  S.settings.ptz_zone = z;
+  var done = saveGroup("ptz_zone", mut);
   renderZone();
-  return saveSettings({ ptz_zone: z });
+  return done;
 }
 /* Capture an edge from where the operator has just aimed the camera, so the
    zone is set by driving the head rather than working out bearings by hand. */
@@ -540,8 +565,16 @@ function renderZone() {
   if ($("parkOn")) $("parkOn").checked = !!z.parkEnabled;
 }
 function restartApp() {
-  fetch("/axis-cgi/applications/control.cgi?action=restart&package=heavyx",
-        { credentials: "same-origin" });
+  request("/axis-cgi/applications/control.cgi?action=restart&package=heavyx").catch(function () {});
+  notice("Restarting. The model takes a minute or two to load, then this page reloads.");
+  /* Everything on this page depends on the model's geometry, so start over
+     once it is back rather than mix old and new. */
+  setTimeout(function wait() {
+    jget("status").then(function (st) {
+      if (st.model && st.model.state === true) location.reload();
+      else setTimeout(wait, 3000);
+    }).catch(function () { setTimeout(wait, 3000); });
+  }, 6000);
 }
 
 /* ============ boot ============ */
@@ -559,9 +592,10 @@ function boot() {
     S.allLabels = (m.labels || []).slice();
     initFromSettings();
     startVideo();
+    /* The app answers before its model has loaded; without the model's
+       geometry nothing here lines up, so ask again until it is there. */
+    if (!S.modelCfg) setTimeout(boot, 3000);
   }).catch(function () { setTimeout(boot, 2000); });
-  pollStatus();
-  setInterval(pollStatus, 1000);
 }
 function initFromSettings() {
   var st = S.settings;
@@ -594,11 +628,17 @@ function initFromSettings() {
 function startVideo() {
   var m = S.modelCfg || {};
   var host = window.location.hostname;
+  var res = (m.videoWidth || 856) + "x" + (m.videoHeight || 640);
+  var old = $("stage").querySelector("media-stream-player");
+  if (old && old.getAttribute("resolution") === res) return;
+  if (old) old.remove();
   var el = document.createElement("media-stream-player");
   el.setAttribute("hostname", host);
+  /* the player asks over plain http otherwise, which an https page blocks */
+  if (location.protocol === "https:") el.setAttribute("secure", "true");
   el.setAttribute("format", "RTP_H264");
   el.setAttribute("autoplay", "");
-  el.setAttribute("resolution", (m.videoWidth || 856) + "x" + (m.videoHeight || 640));
+  el.setAttribute("resolution", res);
   $("stage").appendChild(el);
   fitVideoRect();
 }
@@ -636,33 +676,33 @@ function pollStatus() {
     S.status = st;
     S.dets = (st.labels && st.labels.detections) || [];
     S.spark.push(S.dets.length); if (S.spark.length > 60) S.spark.shift();
-    /* The app already caches the head's bearing, so read it from status
-       rather than hitting ptz.cgi from the browser as well. */
     var zl = $("zoneLive"), p = st.ptz || {};
+    /* Steering may have been switched from another page or by a script */
+    if (p.supported && p.state && S.settings && S.settings.ptz)
+      S.settings.ptz.enabled = p.state !== "disabled";
+    var known = typeof p.pan === "number";
     if (zl) {
-      zl.textContent = (typeof p.pan === "number")
+      zl.textContent = known
         ? "pan " + p.pan.toFixed(1) + "°  ·  tilt " + p.tilt.toFixed(1) + "°" +
           (p.inZone === false ? "   — OUTSIDE ZONE" : "")
         : "pan —  ·  tilt —";
       zl.style.color = (p.inZone === false) ? "var(--fail)" : "var(--accent)";
     }
+    if (known) {
+      $("pv").textContent = p.pan.toFixed(1) + "°";
+      $("tv").textContent = p.tilt.toFixed(1) + "°";
+      if (typeof p.zoom === "number") $("zv").textContent = (p.zoom / 1000 + 1).toFixed(2) + "×";
+    }
     render();
   }).catch(function () {
+    /* Boxes and green lights from the last answer would look live */
+    S.dets = []; $("boxes").innerHTML = "";
+    ["dotModel", "dotOverlay", "dotPtz"].forEach(function (id) {
+      $(id).style.background = "#3a3830"; $(id).style.animation = "none";
+    });
     $("eyebrow").textContent = "APP UNREACHABLE";
     $("eyebrow").style.color = "var(--fail)";
-  });
-  /* PTZ position (only meaningful on PTZ units) */
-  if (S.status && S.status.ptz && S.status.ptz.supported) {
-    fetch("/axis-cgi/com/ptz.cgi?query=position&camera=1", { credentials: "same-origin" })
-      .then(function (r) { return r.text(); }).then(function (t) {
-        var kv = {}; t.trim().split(/\r?\n/).forEach(function (l) {
-          var p = l.split("="); if (p.length === 2) kv[p[0]] = p[1];
-        });
-        if (kv.pan != null) $("pv").textContent = (+kv.pan).toFixed(1) + "°";
-        if (kv.tilt != null) $("tv").textContent = (+kv.tilt).toFixed(1) + "°";
-        if (kv.zoom != null) $("zv").textContent = (kv.zoom / 1000 + 1).toFixed(2) + "×";
-      }).catch(function () {});
-  }
+  }).then(function () { setTimeout(pollStatus, 1000); });   /* never two at once */
 }
 
 /* ============ render ============ */
@@ -803,10 +843,11 @@ function renderPriority() {
     row.innerHTML =
       '<span class="mono" style="font-size:10px;color:var(--dim);width:16px;flex:none">' + String(i + 1).padStart(2, "0") + "</span>" +
       '<input type="checkbox" ' + (on ? "checked" : "") + ' style="accent-color:var(--accent)" title="follow eligibility">' +
-      '<span class="nm' + (on ? "" : " off") + '">' + name + "</span>" +
+      '<span class="nm' + (on ? "" : " off") + '"></span>' +
       '<span class="bdg"></span>' +
       '<button class="mvbtn" data-d="-1" title="raise priority">▴</button>' +
       '<button class="mvbtn" data-d="1" title="lower priority">▾</button>';
+    row.querySelector(".nm").textContent = name;
     row.querySelector("input").addEventListener("change", function (e) {
       if (e.target.checked) S.enabledSet.add(name); else S.enabledSet.delete(name);
       persistPriority();
@@ -886,7 +927,7 @@ function renderScaleBtns() {
     b.onclick = function () {
       if (n === cur) return;
       if (!confirm("Changing scale mode restarts the app. Continue?")) return;
-      saveSettings({ scaleMode: n }).then(function () { restartApp(); });
+      saveSettings({ scaleMode: n }).then(function (ok) { if (ok) restartApp(); });
     };
     host.appendChild(b);
   });
@@ -1094,7 +1135,12 @@ function drawAoiHandles() {
   });
 }
 function renderAoiSummary() {
-  var n = ((S.settings && S.settings.aoi_polygon) || []).length;
+  var poly = (S.settings && S.settings.aoi_polygon) || [];
+  var m = S.modelCfg || {}, mw = m.modelWidth || 640, mh = m.modelHeight || 640;
+  var full = poly.length === 4 && poly.every(function (p) {
+    return (p.x <= 0 || p.x >= mw) && (p.y <= 0 || p.y >= mh);
+  });
+  var n = full ? 0 : poly.length;
   var e = ((S.settings && S.settings.exclude_polygons) || []).length;
   $("aoiSummary").textContent = (n ? n + "-point zone" : "full frame") + " · " + e + " exclusion" + (e === 1 ? "" : "s");
 }
@@ -1103,6 +1149,11 @@ function aoiEnter() {
   S.aoiBackup = JSON.parse(JSON.stringify(S.aoiPoints));
   if (S.aoiPoints.length < 3)
     S.aoiPoints = [{x:10,y:10},{x:90,y:10},{x:90,y:90},{x:10,y:90}];
+  /* The default zone covers the padding above and below the picture too, which
+     put its corners, and the handles to drag them, outside the window. */
+  S.aoiPoints = S.aoiPoints.map(function (p) {
+    return { x: Math.min(100, Math.max(0, p.x)), y: Math.min(100, Math.max(0, p.y)) };
+  });
   setDrawer(false);
   $("aoibar").style.display = "flex";
   drawAoi(); drawAoiHandles(); render();
@@ -1146,6 +1197,7 @@ function setTab(t) {
 
 setDrawer(S.drawer);
 boot();
+pollStatus();
 </script>
 </body>
 </html>

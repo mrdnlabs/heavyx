@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
+#include <unistd.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <errno.h>
@@ -127,8 +129,10 @@ int save_jpeg_to_file(const char* path, const unsigned char* jpeg, unsigned size
         return 0;
     }
     size_t written = fwrite(jpeg, 1, size, f);
-    fclose(f);
-    return (written == size) ? 1 : 0;
+    int closed = fclose(f) == 0;   /* a full card often only shows up here */
+    if (written == size && closed) return 1;
+    unlink(path);
+    return 0;
 }
 
 /**
@@ -286,8 +290,8 @@ static pthread_mutex_t sd_q_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  sd_q_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t       sd_thread;
 static volatile int    sd_thread_run = 0;
-static volatile int    sd_on_disk    = -1;   /* -1 = not counted yet */
-static volatile int    sd_dropped    = 0;
+static _Atomic int     sd_on_disk    = -1;   /* -1 = not counted yet */
+static _Atomic int     sd_dropped    = 0;
 
 static void sd_job_free(sd_job_t* j)
 {
@@ -296,6 +300,71 @@ static void sd_job_free(sd_job_t* j)
     free(j->labels);
     j->rgb = NULL;
     j->labels = NULL;
+}
+
+/* The card is shared with the camera's own recordings: leave them room. */
+#define SD_MIN_FREE_BYTES (256ULL * 1024 * 1024)
+
+static const char* _Atomic sd_error = "";
+const char* sd_last_error(void) { return sd_error; }
+
+static void sd_fail(const char* why)
+{
+    if (strcmp(sd_error, why) != 0)   /* once per problem, not per capture */
+        syslog(LOG_WARNING, "sd_writer: %s\n", why);
+    sd_error = why;
+}
+
+/* Label first, then the image under a temporary name, then rename: exports
+ * list images, so an image only becomes visible once it and its label are
+ * complete. The other way round, an export could take an image without its
+ * label, which training reads as "nothing here". */
+static void sd_write_capture(const sd_job_t* job)
+{
+    struct statvfs fs;
+    if (!ensure_sd_images_directory() || !ensure_sd_labels_directory()) {
+        sd_on_disk = -1;           /* card gone: count again when one is back */
+        sd_fail("no usable SD card");
+        return;
+    }
+    if (sd_on_disk < 0)
+        sd_on_disk = sd_count_images();
+    if (statvfs(SD_FOLDER, &fs) == 0 &&
+        (unsigned long long)fs.f_bavail * fs.f_frsize < SD_MIN_FREE_BYTES) {
+        sd_fail("SD card is nearly full, capture paused");
+        return;
+    }
+
+    unsigned jpeg_size = 0;
+    unsigned char* jpeg = Model_EncodeRGBToJPEG(job->rgb, job->w, job->h, &jpeg_size);
+    if (!jpeg || !jpeg_size) {
+        free(jpeg);                /* non-NULL with zero length still owns memory */
+        sd_fail("JPEG encoding failed");
+        return;
+    }
+
+    char fimg[320], ftmp[320], flbl[320];
+    snprintf(fimg, sizeof(fimg), "%s/images/%.0f.jpg", SD_FOLDER, job->ts);
+    snprintf(ftmp, sizeof(ftmp), "%s/images/.%.0f.tmp", SD_FOLDER, job->ts);
+    snprintf(flbl, sizeof(flbl), "%s/labels/%.0f.txt", SD_FOLDER, job->ts);
+
+    int ok = 0;
+    FILE* f = fopen(flbl, "w");
+    if (f) {
+        ok = !job->labels || fputs(job->labels, f) >= 0;
+        ok = fclose(f) == 0 && ok;
+    }
+    ok = ok && save_jpeg_to_file(ftmp, jpeg, jpeg_size);
+    ok = ok && rename(ftmp, fimg) == 0;
+    free(jpeg);
+    if (!ok) {
+        unlink(ftmp);
+        unlink(flbl);
+        sd_fail("could not write to the SD card");
+        return;
+    }
+    if (sd_on_disk >= 0) sd_on_disk++;
+    sd_error = "";
 }
 
 static void* sd_writer_main(void* arg)
@@ -321,35 +390,7 @@ static void* sd_writer_main(void* arg)
         pthread_mutex_unlock(&sd_q_lock);
 
         /* Everything from here down is slow and deliberately off the main loop. */
-        if (sd_on_disk < 0)
-            sd_on_disk = sd_count_images();
-
-        if (ensure_sd_images_directory() && ensure_sd_labels_directory()) {
-            unsigned jpeg_size = 0;
-            unsigned char* jpeg = Model_EncodeRGBToJPEG(job.rgb, job.w, job.h, &jpeg_size);
-            if (jpeg && jpeg_size) {
-                char fimg[320], flbl[320];
-                snprintf(fimg, sizeof(fimg), "%s/images/%.0f.jpg", SD_FOLDER, job.ts);
-                snprintf(flbl, sizeof(flbl), "%s/labels/%.0f.txt", SD_FOLDER, job.ts);
-                if (save_jpeg_to_file(fimg, jpeg, jpeg_size)) {
-                    FILE* f = fopen(flbl, "w");
-                    if (f) {
-                        if (job.labels) fputs(job.labels, f);
-                        fclose(f);
-                    } else {
-                        syslog(LOG_WARNING, "sd_writer: cannot write labels %s: %s\n",
-                               flbl, strerror(errno));
-                    }
-                    if (sd_on_disk >= 0) sd_on_disk++;
-                } else {
-                    syslog(LOG_WARNING, "sd_writer: failed to save %s\n", fimg);
-                }
-                free(jpeg);
-            } else {
-                free(jpeg);   /* non-NULL with zero length still owns memory */
-                syslog(LOG_WARNING, "sd_writer: JPEG encode failed (%dx%d)\n", job.w, job.h);
-            }
-        }
+        sd_write_capture(&job);
         sd_job_free(&job);
     }
     return NULL;
@@ -426,7 +467,7 @@ int sd_image_count_cached(void)
 
 void sd_image_count_reset(void)
 {
-    sd_on_disk = 0;
+    sd_on_disk = sd_count_images();
 }
 
 int sd_dropped_count(void) { return sd_dropped; }
@@ -436,7 +477,7 @@ int sd_count_images(void)
     char path[256];
     snprintf(path, sizeof(path), "%s/images", SD_FOLDER);
     DIR* d = opendir(path);
-    if (!d) return 0;
+    if (!d) return -1;             /* no card, or not mounted yet: unknown */
     int count = 0;
     struct dirent* entry;
     while ((entry = readdir(d)) != NULL) {
@@ -453,24 +494,25 @@ static int delete_dir_contents(const char* dirpath)
     if (!d) return 1;  /* not an error if dir doesn't exist */
     struct dirent* entry;
     char fpath[512];
+    int failed = 0;
     while ((entry = readdir(d)) != NULL) {
-        if (entry->d_name[0] == '.') continue;
+        /* Not every dot file: interrupted captures leave ".<name>.tmp" */
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         snprintf(fpath, sizeof(fpath), "%s/%s", dirpath, entry->d_name);
-        if (remove(fpath) != 0)
+        if (remove(fpath) != 0 && failed++ == 0)
             syslog(LOG_WARNING, "sd_clear: failed to remove %s: %s\n", fpath, strerror(errno));
     }
     closedir(d);
-    return 1;
+    return failed == 0;
 }
 
 int sd_clear_directories(void)
 {
     char path[256];
     snprintf(path, sizeof(path), "%s/images", SD_FOLDER);
-    delete_dir_contents(path);
+    int ok = delete_dir_contents(path);
     snprintf(path, sizeof(path), "%s/labels", SD_FOLDER);
-    delete_dir_contents(path);
-    return 1;
+    return delete_dir_contents(path) && ok;
 }
 
 /* ------------------------------------------------------------------
@@ -568,8 +610,8 @@ sd_tar_plan* sd_tar_plan_create(const char* after, int count, int* total, int* r
         const char* stem = stems[first + i];
         struct stat st;
         snprintf(path, sizeof(path), "%s/images/%s.jpg", SD_FOLDER, stem);
-        if (stat(path, &st) != 0)
-            continue;              /* vanished since the listing */
+        if (stat(path, &st) != 0 || access(path, R_OK) != 0)
+            continue;              /* vanished since the listing, or unreadable */
         sd_tar_entry* e = &plan->e[plan->n++];
         snprintf(e->stem, sizeof(e->stem), "%s", stem);
         e->jpg_size = (unsigned long long)st.st_size;
@@ -621,31 +663,39 @@ static void tar_header(unsigned char h[512], const char* name,
     h[155] = ' ';
 }
 
-/* Writes exactly the size the plan promised: a file that shrank or vanished
- * since it was stat'ed is zero-filled, so Content-Length stays true. */
+/* A file that cannot be read in full any more ends the export: the client
+ * sees fewer bytes than Content-Length promised and knows to retry, whereas
+ * padding with zeros handed it a corrupt image that looked fine. */
 static int tar_put_file(sd_tar_write_fn write, void* ctx, unsigned char* buf,
                         size_t bufsz, const char* name, const char* path,
                         unsigned long long size, time_t mtime)
 {
-    tar_header(buf, name, size, mtime);
-    if (!write(ctx, buf, 512))
-        return 0;
     FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    tar_header(buf, name, size, mtime);
+    if (!write(ctx, buf, 512)) {
+        fclose(f);
+        return 0;
+    }
     unsigned long long left = tar_padded(size);
     unsigned long long data = size;
     while (left > 0) {
         size_t want = left < bufsz ? (size_t)left : bufsz;
         size_t from_file = data < want ? (size_t)data : want;
-        size_t got = (f && from_file) ? fread(buf, 1, from_file, f) : 0;
-        memset(buf + got, 0, want - got);
+        if (from_file && fread(buf, 1, from_file, f) != from_file) {
+            syslog(LOG_WARNING, "sd_export: cannot read %s\n", path);
+            fclose(f);
+            return 0;
+        }
+        memset(buf + from_file, 0, want - from_file);   /* padding to 512 */
         data -= from_file;
         left -= want;
         if (!write(ctx, buf, want)) {
-            if (f) fclose(f);
+            fclose(f);
             return 0;
         }
     }
-    if (f) fclose(f);
+    fclose(f);
     return 1;
 }
 

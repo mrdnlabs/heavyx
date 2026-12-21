@@ -23,6 +23,7 @@ bool Video_Start_YUV(unsigned int width, unsigned int height) {
 	}
     if (!startFrameFetch(yuvProvider)) {
         destroyImgProvider(yuvProvider);
+        yuvProvider = NULL;
         LOG_WARN("%s: Unable to start frame fetch\n", __func__);
 		return false;
     }

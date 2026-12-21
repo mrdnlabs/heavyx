@@ -21,7 +21,10 @@
  * @param password       Password for basic/digest auth (may be NULL).
  * @param token          Bearer token (may be NULL).
  *
- * @return 1 on success (HTTP 2xx), 0 on failure (network, curl, or HTTP error).
+ * Returns at once: a worker thread does the posting and reports the result in
+ * status "output.httpCropError". Everything passed in is copied.
+ *
+ * @return 1 if accepted, 0 if dropped because an earlier post is still waiting.
  */
 int output_http_post_json(
     const char* url,
@@ -31,5 +34,8 @@ int output_http_post_json(
     const char* password,
     const char* token
 );
+
+/** Stop the worker. Waits for a post in progress, 10 s at most. */
+void output_http_stop(void);
 
 #endif // OUTPUT_HTTP_H

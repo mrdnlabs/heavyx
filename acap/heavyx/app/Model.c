@@ -23,7 +23,7 @@
 #define LOG_WARN(fmt, args...)    { syslog(LOG_WARNING, fmt, ## args); printf(fmt, ## args);}
 //#define LOG_TRACE(fmt, args...)   { syslog(LOG_INFO, fmt, ## args); printf(fmt, ## args); }
 #define LOG_TRACE(fmt, args...)   {}
-#define MODEL_MAX_CACHED_CROPS 5
+#define MODEL_MAX_CACHED_CROPS 32
 
 static bool createAndMapTmpFile(char* fileName, size_t fileSize, void** mappedAddr, int* convFd);
 float iou(float x1, float y1, float w1, float h1, float x2, float y2, float w2, float h2);
@@ -69,6 +69,8 @@ static larodTensor** ppInputTensors = NULL;
 static larodTensor** ppOutputTensors = 0;
 static size_t yuyvBufferSize = 0;
 static size_t outputBufferSize = 0;
+/* What was actually mapped, so cleanup unmaps exactly that and no more. */
+static size_t larodInputSize = 0, ppLbSize = 0, ppInputSizeHD = 0, ppOutputSizeHD = 0;
 //For cropping
 static unsigned char* original_rgb_buffer = NULL;
 /* Set from Output's capture tick (main thread), cleared by the inference loop
@@ -121,7 +123,6 @@ static int   lbContentH = 0, lbPadY = 0;
 static void* ppLbAddr = MAP_FAILED;
 static int   ppLbFd = -1;
 
-int inferenceErrors = 5;
 static int currentRefId = 1;
 
 typedef struct {
@@ -158,13 +159,12 @@ Model_Inference(VdoBuffer* image) {
         LOG_TRACE("%s: No image\n", __func__);
         return 0;
     }
-    if (ACAP_STATUS_Bool("model", "state") == 0) {
-        LOG_TRACE("%s: Model not running\n", __func__);
-        return 0;
-    }
-    if (inferenceErrors <= 0) {
-        LOG_WARN("Too many inference errors.  Model stopped\n");
-        Model_Cleanup();
+    /* Whether to keep trying after a failure is ImageProcess's decision: it
+     * retries, and restarts the app if nothing works for a while. A lifetime
+     * error budget here meant five transient errors, however far apart,
+     * stopped detection for good. */
+    if (!infReq) {
+        LOG_TRACE("%s: Model not set up\n", __func__);
         return 0;
     }
 
@@ -203,7 +203,6 @@ Model_Inference(VdoBuffer* image) {
 			ACAP_STATUS_SetString("output", "cropError", "HD preprocessing failed - crops unavailable");
 			ACAP_STATUS_SetNumber("output", "cropErrorTime", ACAP_DEVICE_Timestamp());
 			larodClearError(&error);
-			inferenceErrors--;
 			return 0;
 		}
 		original_rgb_buffer = (unsigned char*)ppOutputAddrHD;
@@ -218,7 +217,6 @@ Model_Inference(VdoBuffer* image) {
         ACAP_STATUS_SetString("model", "status", "Preprocessing failed");
         ACAP_STATUS_SetString("model", "error", "Image preprocessing failed");
         larodClearError(&error);
-        inferenceErrors--;
         return 0;
     }
     
@@ -229,7 +227,6 @@ Model_Inference(VdoBuffer* image) {
     }
     if (lseek(larodOutput1Fd, 0, SEEK_SET) == -1) {
         LOG_WARN("%s: Unable to rewind output file position: %s\n", __func__, strerror(errno));
-        inferenceErrors--;
         return 0;
     }
     
@@ -239,7 +236,6 @@ Model_Inference(VdoBuffer* image) {
         ACAP_STATUS_SetString("model", "status", "Inference failed");
         ACAP_STATUS_SetString("model", "error", "Model inference execution failed");
         larodClearError(&error);
-        inferenceErrors--;
         return 0;
     }
 
@@ -364,6 +360,11 @@ Model_GetImageData(const cJSON* detection, unsigned* jpeg_size, int* out_x, int*
         }
     }
 
+    /* The cache owns every buffer handed out (callers never free them), so once
+     * it is full there is nobody to free another one: skip the crop. */
+    if (numCropCache >= MODEL_MAX_CACHED_CROPS)
+        return NULL;
+
     int leftborder_px = cropping && cJSON_GetObjectItem(cropping, "leftborder") ? cJSON_GetObjectItem(cropping, "leftborder")->valueint : 0;
     int rightborder_px = cropping && cJSON_GetObjectItem(cropping, "rightborder") ? cJSON_GetObjectItem(cropping, "rightborder")->valueint : 0;
     int topborder_px = cropping && cJSON_GetObjectItem(cropping, "topborder") ? cJSON_GetObjectItem(cropping, "topborder")->valueint : 0;
@@ -456,26 +457,24 @@ Model_GetImageData(const cJSON* detection, unsigned* jpeg_size, int* out_x, int*
     // Clear crop error on success
     ACAP_STATUS_SetNull("output", "cropError");
 
-    if (numCropCache < MODEL_MAX_CACHED_CROPS) {
-        cropCache[numCropCache].refId = refId;
-        cropCache[numCropCache].crop_x = det_x;
-        cropCache[numCropCache].crop_y = det_y;
-        cropCache[numCropCache].crop_w = det_w;
-        cropCache[numCropCache].crop_h = det_h;
-        cropCache[numCropCache].img_w = crop_w;
-        cropCache[numCropCache].img_h = crop_h;
-        cropCache[numCropCache].jpeg_buf = jpeg_buf;
-        cropCache[numCropCache].jpeg_size = jpeglen;
-        numCropCache++;
-    }
+    cropCache[numCropCache].refId = refId;
+    cropCache[numCropCache].crop_x = det_x;
+    cropCache[numCropCache].crop_y = det_y;
+    cropCache[numCropCache].crop_w = det_w;
+    cropCache[numCropCache].crop_h = det_h;
+    cropCache[numCropCache].img_w = crop_w;
+    cropCache[numCropCache].img_h = crop_h;
+    cropCache[numCropCache].jpeg_buf = jpeg_buf;
+    cropCache[numCropCache].jpeg_size = jpeglen;
+    numCropCache++;
 
     if (jpeg_size) *jpeg_size = (unsigned)jpeglen;
     if (out_x) *out_x = det_x;
     if (out_y) *out_y = det_y;
     if (out_w) *out_w = det_w;
     if (out_h) *out_h = det_h;
-	*img_w = crop_w;
-	*img_h = crop_h;
+	if (img_w) *img_w = crop_w;
+	if (img_h) *img_h = crop_h;
 
     LOG_TRACE("%s>\n", __func__);
     return jpeg_buf;
@@ -587,16 +586,21 @@ int Model_GetLabelIndex(const char* label) {
     return 0;
 }
 
+/* x,y is the TOP-LEFT corner, which is how detections are stored. This used to
+ * treat it as the centre, which is only equivalent when both boxes are the
+ * same size: with different sizes each box was shifted up and left by half its
+ * own size, so a truck beside a bigger excavator, not touching it, came out as
+ * overlapping and the weaker of the two was dropped. */
 float iou(float x1, float y1, float w1, float h1, float x2, float y2, float w2, float h2) {
-    float xx1 = fmax(x1 - (w1 / 2), x2 - (w2 / 2));
-    float yy1 = fmax(y1 - (h1 / 2), y2 - (h2 / 2));
-    float xx2 = fmin(x1 + (w1 / 2), x2 + (w2 / 2));
-    float yy2 = fmin(y1 + (h1 / 2), y2 + (h2 / 2));
+    float xx1 = fmaxf(x1, x2);
+    float yy1 = fmaxf(y1, y2);
+    float xx2 = fminf(x1 + w1, x2 + w2);
+    float yy2 = fminf(y1 + h1, y2 + h2);
 
-    float inter  = fmax(0, xx2 - xx1) * fmax(0, yy2 - yy1);
+    float inter  = fmaxf(0, xx2 - xx1) * fmaxf(0, yy2 - yy1);
     float union_ = w1 * h1 + w2 * h2 - inter;
 
-    return inter / union_;
+    return union_ > 0 ? inter / union_ : 0;
 }
 
 cJSON* non_maximum_suppression(cJSON* list) {
@@ -683,6 +687,12 @@ createAndMapTmpFile(char* fileName, size_t fileSize, void** mappedAddr, int* con
     return true;
 }
 
+static void unmapTmpFile(void** addr, size_t size, int* fd) {
+    if (*addr != MAP_FAILED) munmap(*addr, size);
+    *addr = MAP_FAILED;
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
 
 void
 Model_Cleanup() {
@@ -699,24 +709,44 @@ Model_Cleanup() {
 	labelBuffer = NULL;
 	numLabels = 0;
 
-	if( ppMap ) larodDestroyMap(&ppMap);
-    if( ppModel ) larodDestroyModel(&ppModel);
-    larodDestroyModel(&InfModel);
+    /* Everything that needs the connection goes before the disconnect, and
+     * everything is reset so that running this twice is harmless: setup calls
+     * it on failure and shutdown calls it again. */
+    if (ppReq)   larodDestroyJobRequest(&ppReq);
+    if (ppReqHD) larodDestroyJobRequest(&ppReqHD);
+    if (infReq)  larodDestroyJobRequest(&infReq);
+    if (conn) {
+        if (ppInputTensors)    larodDestroyTensors(conn, &ppInputTensors, ppInputs, &error);
+        larodClearError(&error);
+        if (ppOutputTensors)   larodDestroyTensors(conn, &ppOutputTensors, ppOutputs, &error);
+        larodClearError(&error);
+        if (ppInputTensorsHD)  larodDestroyTensors(conn, &ppInputTensorsHD, ppNumInputsHD, &error);
+        larodClearError(&error);
+        if (ppOutputTensorsHD) larodDestroyTensors(conn, &ppOutputTensorsHD, ppNumOutputsHD, &error);
+        larodClearError(&error);
+        if (inputTensors)      larodDestroyTensors(conn, &inputTensors, inputs, &error);
+        larodClearError(&error);
+        if (outputTensors)     larodDestroyTensors(conn, &outputTensors, outputs, &error);
+        larodClearError(&error);
+    }
+    ppInputTensors = ppOutputTensors = ppInputTensorsHD = ppOutputTensorsHD = NULL;
+    inputTensors = outputTensors = NULL;
+    if (ppMap)     larodDestroyMap(&ppMap);
+    if (ppMapHD)   larodDestroyMap(&ppMapHD);
+    if (ppModel)   larodDestroyModel(&ppModel);
+    if (ppModelHD) larodDestroyModel(&ppModelHD);
+    if (InfModel)  larodDestroyModel(&InfModel);
     if (conn) larodDisconnect(&conn, NULL);
+    conn = NULL;
     if (larodModelFd >= 0) close(larodModelFd);
-    if (larodInputAddr != MAP_FAILED) munmap(larodInputAddr, modelWidth * modelHeight * channels);
-    if (larodInputFd >= 0) close(larodInputFd);
-    if (ppLbAddr != MAP_FAILED) munmap(ppLbAddr, (size_t)modelWidth * lbContentH * channels);
-    if (ppLbFd >= 0) close(ppLbFd);
-    ppLbAddr = MAP_FAILED;
-    ppLbFd = -1;
-    if (ppInputAddr != MAP_FAILED) munmap(ppInputAddr, modelWidth * modelHeight * channels);
-    if (ppInputFd >= 0) close(ppInputFd);
-    if (larodOutput1Addr != MAP_FAILED) munmap(larodOutput1Addr, outputBufferSize);
-    larodDestroyJobRequest(&ppReq);
-    larodDestroyJobRequest(&infReq);
-    larodDestroyTensors(conn, &inputTensors, inputs, &error);
-    larodDestroyTensors(conn, &outputTensors, outputs, &error);
+    larodModelFd = -1;
+    unmapTmpFile(&larodInputAddr,   larodInputSize,   &larodInputFd);
+    unmapTmpFile(&ppLbAddr,         ppLbSize,         &ppLbFd);
+    unmapTmpFile(&ppInputAddr,      yuyvBufferSize,   &ppInputFd);
+    unmapTmpFile(&larodOutput1Addr, outputBufferSize, &larodOutput1Fd);
+    unmapTmpFile(&ppInputAddrHD,    ppInputSizeHD,    &ppInputFdHD);
+    unmapTmpFile(&ppOutputAddrHD,   ppOutputSizeHD,   &ppOutputFdHD);
+    original_rgb_buffer = NULL;
     larodClearError(&error);
 	ACAP_STATUS_SetString("model","status","Model stopped");
 	ACAP_STATUS_SetBool("model","state", 0);	
@@ -753,6 +783,17 @@ cJSON* Model_Setup(void) {
     const char* platform = ACAP_DEVICE_Prop("platform");
     const char* chipString = "cpu-tflite";  // Default fallback
 
+    /* "Unknown" means the camera did not answer basicdeviceinfo, which happens
+     * when the app starts before the web server at boot -- not that this is
+     * some other chip. Falling through would quietly run the model on the CPU
+     * until the next restart, so fail instead and let the app retry. */
+    if (platform && strcmp(platform, "Unknown") == 0) {
+        LOG_WARN("%s: Camera did not report its platform yet\n", __func__);
+        ACAP_STATUS_SetString("model", "error", "Camera not ready - platform unknown");
+        Model_Cleanup();
+        return 0;
+    }
+
     if (platform) {
         if (strstr(platform, "Artpec-8")) {
             chipString = "axis-a8-dlpu-tflite";
@@ -779,8 +820,20 @@ cJSON* Model_Setup(void) {
     }
 
     InfModel = larodLoadModel(conn, larodModelFd, device, LAROD_ACCESS_PRIVATE, "object_detection", NULL, &error);
+    if (!InfModel && strcmp(activeModelPath, CUSTOM_MODEL_PATH) == 0) {
+        /* A damaged upload must not leave the camera without detection. */
+        LOG_WARN("%s: Uploaded model would not load (%s) - using the built-in model\n",
+                 __func__, error ? error->msg : "unknown");
+        larodClearError(&error);
+        close(larodModelFd);
+        activeModelPath = DEFAULT_MODEL_PATH;
+        activeLabelsPath = DEFAULT_LABELS_PATH;
+        larodModelFd = open(activeModelPath, O_RDONLY);
+        if (larodModelFd >= 0)
+            InfModel = larodLoadModel(conn, larodModelFd, device, LAROD_ACCESS_PRIVATE, "object_detection", NULL, &error);
+    }
     if (!InfModel) {
-        LOG_WARN("%s: Unable to load model: %s\n", __func__, error->msg);
+        LOG_WARN("%s: Unable to load model: %s\n", __func__, error ? error->msg : "unknown");
         ACAP_STATUS_SetString("model", "status", "Model load failed");
         ACAP_STATUS_SetString("model", "error", "Unable to load model file");
         ACAP_STATUS_SetBool("model", "state", 0);
@@ -835,6 +888,15 @@ cJSON* Model_Setup(void) {
 
     boxes = outputDims->dims[1];
     int stride = outputDims->dims[2];
+    if (channels != 3 || modelWidth == 0 || modelHeight == 0 || boxes == 0 || stride <= 5) {
+        LOG_WARN("%s: Not a YOLOv5 model (input %ux%ux%u, output %u x %d)\n", __func__,
+                 modelWidth, modelHeight, channels, boxes, stride);
+        ACAP_STATUS_SetString("model", "error", "Unsupported model shape");
+        larodDestroyTensors(conn, &tempInputTensors, inputs, NULL);
+        larodDestroyTensors(conn, &tempOutputTensors, outputs, NULL);
+        Model_Cleanup();
+        return 0;
+    }
     classes = stride - 5;  // YOLOv5 format: x,y,w,h,objectness,class1...classN
 
     LOG("Model output: %u boxes, %u classes, stride=%d\n", boxes, classes, stride);
@@ -935,6 +997,13 @@ cJSON* Model_Setup(void) {
     }
     if (scaleMode == SCALE_MODE_LETTERBOX) {
         lbContentH = MAP_LetterboxContentH(modelWidth, videoWidth, videoHeight);
+        if (lbContentH <= 0 || lbContentH > (int)modelHeight) {
+            LOG_WARN("%s: A %ux%u model is too wide to letterbox - use balanced mode\n",
+                     __func__, modelWidth, modelHeight);
+            ACAP_STATUS_SetString("model", "error", "Model shape does not support letterbox mode");
+            Model_Cleanup();
+            return 0;
+        }
         lbPadY = (modelHeight - lbContentH) / 2;
         LOG("Letterbox: %ux%u frame -> %ux%d picture, %d px padding top and bottom\n",
             videoWidth, videoHeight, modelWidth, lbContentH, lbPadY);
@@ -1097,7 +1166,7 @@ cJSON* Model_Setup(void) {
         return 0;
     }
     // HD preprocessing tensors
-    ppInputTensorsHD = larodCreateModelInputs(ppModelHD, &inputs, &error);
+    ppInputTensorsHD = larodCreateModelInputs(ppModelHD, &ppNumInputsHD, &error);
     if (!ppInputTensorsHD) {
         LOG_WARN("%s: Failed retrieving HD input tensors: %s\n", __func__, error->msg);
         larodClearError(&error);
@@ -1105,7 +1174,7 @@ cJSON* Model_Setup(void) {
         return 0;
     }
 
-    ppOutputTensorsHD = larodCreateModelOutputs(ppModelHD, &outputs, &error);
+    ppOutputTensorsHD = larodCreateModelOutputs(ppModelHD, &ppNumOutputsHD, &error);
     if (!ppOutputTensorsHD) {
         LOG_WARN("%s: Failed retrieving HD output tensors: %s\n", __func__, error->msg);
         larodClearError(&error);
@@ -1173,13 +1242,15 @@ cJSON* Model_Setup(void) {
         return 0;
     }
 
-    if (!createAndMapTmpFile(OBJECT_DETECTOR_INPUT_FILE_PATTERN, modelWidth * modelHeight * channels, &larodInputAddr, &larodInputFd)) {
+    larodInputSize = (size_t)modelWidth * modelHeight * channels;
+    if (!createAndMapTmpFile(OBJECT_DETECTOR_INPUT_FILE_PATTERN, larodInputSize, &larodInputAddr, &larodInputFd)) {
         LOG_WARN("%s: Could not allocate input tensor\n", __func__);
         Model_Cleanup();
         return 0;
     }
     if (lbContentH) {
-        if (!createAndMapTmpFile(PP_LB_OUTPUT_FILE_PATTERN, modelWidth * lbContentH * channels,
+        ppLbSize = (size_t)modelWidth * lbContentH * channels;
+        if (!createAndMapTmpFile(PP_LB_OUTPUT_FILE_PATTERN, ppLbSize,
                                  &ppLbAddr, &ppLbFd)) {
             LOG_WARN("%s: Could not allocate letterbox preprocessing buffer\n", __func__);
             Model_Cleanup();
@@ -1198,6 +1269,10 @@ cJSON* Model_Setup(void) {
     // Allocate space for HD preprocessing input/output
     size_t nv12BufferSizeHD = videoWidth * videoHeight * 3 / 2;
     size_t rgbBufferSizeHD = videoWidth * videoHeight * 3;
+    /* Model_Inference copies yuyvBufferSize bytes in here */
+    if (nv12BufferSizeHD < yuyvBufferSize) nv12BufferSizeHD = yuyvBufferSize;
+    ppInputSizeHD = nv12BufferSizeHD;
+    ppOutputSizeHD = rgbBufferSizeHD;
     if (!createAndMapTmpFile(PP_HD_INPUT_FILE_PATTERN,
                              nv12BufferSizeHD,
 							 &ppInputAddrHD,

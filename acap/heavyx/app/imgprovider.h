@@ -28,6 +28,7 @@
 #include "vdo-types.h"
 
 #define NUM_VDO_BUFFERS (8)
+#define FRAME_TIMEOUT_SECONDS (5)
 
 /**
  * brief A type representing a provider of frames from VDO.
@@ -55,6 +56,8 @@ typedef struct ImgProvider {
     pthread_cond_t frameDeliverCond;
     pthread_t fetcherThread;
     atomic_bool shutDown;
+    /// Set by the fetch thread when the VDO stream has failed for good.
+    atomic_bool failed;
 } ImgProvider_t;
 
 /**
@@ -117,8 +120,11 @@ bool stopFrameFetch(ImgProvider_t* provider);
 /**
  * brief Get the most recent frame the thread has fetched from VDO.
  *
+ * Waits at most FRAME_TIMEOUT_SECONDS: the caller runs on the main loop, so
+ * waiting forever on a dead stream would freeze the whole app, SIGTERM included.
+ *
  * param provider Pointer to an ImgProvider fetching frames.
- * return Pointer to an image buffer on success, otherwise NULL.
+ * return Pointer to an image buffer on success, NULL on timeout or failure.
  */
 VdoBuffer* getLastFrameBlocking(ImgProvider_t* provider);
 

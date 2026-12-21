@@ -229,7 +229,7 @@
                         <p><strong>Model:</strong> <span class="model">Loading...</span></p>
                         <p><strong>Firmware:</strong> <span class="firmware">-</span></p>
                         <p><strong>Serial:</strong> <span class="serial">-</span></p>
-                        <p><strong>CPU Load:</strong> <span class="cpuLoad">-</span>% (load avg 15 min)</p>
+                        <p><strong>CPU Load:</strong> <span class="cpuLoad">-</span> (15 min load average)</p>
                         <p><strong>Network:</strong> <span class="bandwidth">-</span> (1 min average)</p>
                     </div>
                 </div>
@@ -275,9 +275,9 @@
                         <h5 class="mb-0">MQTT Topics</h5>
                     </div>
                     <div class="card-body" style="font-size: 1.2rem;">
-                        <p><strong>heavyx/detections/[serial] </strong></p><p>List of all detection bounding boxes, labels and confidence</p>
-                        <p><strong>heavyx/events/[serial]/[label]/[true/false] </strong></p><p>Mimics events.  Only sent on state change if label is present or not</p>
-                        <p><strong>heavyx/crops/[serial] </strong></p><p>An object with the a cropped detection image data(base64), bounding box,label and confidence</p>
+                        <p><strong>heavyx/detection/[serial] </strong></p><p>List of all detection bounding boxes, labels and confidence</p>
+                        <p><strong>heavyx/event/[serial]/[label]/[true/false] </strong></p><p>Mimics events.  Only sent on state change if label is present or not</p>
+                        <p><strong>heavyx/crop/[serial] </strong></p><p>An object with the a cropped detection image data(base64), bounding box,label and confidence</p>
                     </div>
                 </div>
             </div>
@@ -296,18 +296,6 @@
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
-                </div>
-            </div>
-            <div class="col-md-6">
-                <div class="card h-100">
-                    <div class="card-header">
-                        <h5 class="mb-0">Support</h5>
-                    </div>
-                    <div class="card-body">
-                        <p class="text-muted mb-3">If you find this application useful, please consider supporting its development.</p>
-                            Buy me a coffee
-                        </a>
-                    </div>
                 </div>
             </div>
         </div>
@@ -339,9 +327,8 @@ $(document).ready(function() {
 			$('.serial').text(data.device?.serial || '-');
 			$('.model').text(data.device?.model || '-');
 			$('.firmware').text(data.device?.firmware || '-');
-			// CPU Load: Divide by 2 to account for 2 cores (100% of one core = 50% of total)
 			if (data.status?.device?.cpu !== undefined) {
-				$('.cpuLoad').text(parseInt(data.status.device.cpu / 2));
+				$('.cpuLoad').text(data.status.device.cpu.toFixed(2));
 			} else {
 				$('.cpuLoad').text('-');
 			}
@@ -352,7 +339,7 @@ $(document).ready(function() {
 			}
 
 			// Model
-			$('.modelDescription').text(data.model?.description || 'COCO YOLOv5');
+			$('.modelDescription').text(data.settings?.modelDescription || (data.model?.customModel ? 'Uploaded model' : 'Built-in machinery model'));
 			$('.model_status').text(data.status?.model?.status || 'Loading...');
 			if (data.model?.modelWidth && data.model?.modelHeight) {
 				$('.modelSize').text(data.model.modelWidth + 'x' + data.model.modelHeight);
@@ -394,9 +381,8 @@ $(document).ready(function() {
 				if (data.mqtt?.status) {
 					$('.mqttStatus').text(data.mqtt.status);
 				}
-				// CPU Load: Divide by 2 to account for 2 cores
 				if (data.device?.cpu !== undefined) {
-					$('.cpuLoad').text(parseInt(data.device.cpu / 2));
+					$('.cpuLoad').text(data.device.cpu.toFixed(2));
 				} else {
 					$('.cpuLoad').text('-');
 				}

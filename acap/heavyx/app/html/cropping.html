@@ -639,6 +639,13 @@ var croppingSettings = {
     http_token: '',
     throttle: 100
 };
+// Nothing is saved before the current settings have arrived: the values above
+// are placeholders, and saving them erased the URL and credentials.
+var settingsLoaded = false;
+function canSave() {
+    if (!settingsLoaded) showToast('The settings have not loaded yet. Try again in a moment.', 'warning');
+    return settingsLoaded;
+}
 var isDragging = false;
 var dragBorder = null;
 var startPos = { x: 0, y: 0 };
@@ -652,12 +659,13 @@ $(document).ready(function() {
     $('#save_settings_cropping, #save_settings').on('click', saveSettings);
     // IMMEDIATE save on enable/disable cropping
     $('#cropping_active').on('change', function() {
+        if (!canSave()) { $(this).prop('checked', !this.checked); return; }
         croppingSettings.active = $(this).is(':checked');
         $.ajax({
             type: "POST",
             url: 'settings',
             contentType: 'application/json',
-            data: JSON.stringify({ cropping: croppingSettings }),
+            data: JSON.stringify({ cropping: { active: croppingSettings.active } }),
             success: function() {
                 showToast('Cropping ' + (croppingSettings.active ? 'enabled' : 'disabled') + ' successfully','info');
             },
@@ -681,7 +689,7 @@ function initializePage() {
                 document.title = data.manifest.acapPackageConf.setup.friendlyName + " - Detection Export";
                 $(".acapName").text(data.manifest.acapPackageConf.setup.friendlyName);
                 var topic = "";
-                if( data.mqtt.preTopic && data.mqtt.preTopic.length )
+                if( data.mqtt && data.mqtt.preTopic && data.mqtt.preTopic.length )
                     topic += data.mqtt.preTopic + "/";
                 topic += "crop/" + data.device.serial;
                 $('#mqtt_status_text').text(topic);
@@ -712,16 +720,16 @@ function initializeBorderPreview() {
         const sensitivity = 1;
         switch (dragBorder) {
             case 'top':
-                value = Math.max(0, Math.min(100, value - deltaY * sensitivity));
+                value = Math.max(0, Math.min(200, value - deltaY * sensitivity));
                 break;
             case 'bottom':
-                value = Math.max(0, Math.min(100, value + deltaY * sensitivity));
+                value = Math.max(0, Math.min(200, value + deltaY * sensitivity));
                 break;
             case 'left':
-                value = Math.max(0, Math.min(100, value - deltaX * sensitivity));
+                value = Math.max(0, Math.min(200, value - deltaX * sensitivity));
                 break;
             case 'right':
-                value = Math.max(0, Math.min(100, value + deltaX * sensitivity));
+                value = Math.max(0, Math.min(200, value + deltaX * sensitivity));
                 break;
         }
         croppingSettings[dragBorder + 'border'] = Math.round(value);
@@ -825,9 +833,11 @@ function loadCroppingSettings() {
         success: function(settings) {
             if (settings.cropping) {
                 Object.assign(croppingSettings, settings.cropping);
+                settingsLoaded = true;
                 updateUI();
             }
-        }
+        },
+        error: function() { setTimeout(loadCroppingSettings, 3000); }
     });
 }
 
@@ -878,6 +888,7 @@ function updateStatus() {
 }
 
 function saveSettings() {
+    if (!canSave()) return;
     croppingSettings.active = $('#cropping_active').is(':checked');
     croppingSettings.mqtt = $('#mqtt_output').is(':checked');
     croppingSettings.http = $('#http_output').is(':checked');

@@ -376,17 +376,27 @@
                 .replace(/"/g, '&quot;');
         }
 
+        // In letterbox mode the picture sits between two padding bands of the
+        // model input. Mirrors MAP.h, like index.html does.
+        function pictureBand() {
+            const m = App.model || {};
+            const height = m.scaleModeName === 'letterbox' ? m.letterboxContentHeight : 0;
+            return height ? { top: m.letterboxPadY || 0, height: height } : { top: 0, height: modelHeight };
+        }
+
         function canvasPointFromModel(point) {
+            const band = pictureBand();
             return {
                 x: Math.round((point.x || 0) * canvasWidth / modelWidth),
-                y: Math.round((point.y || 0) * canvasHeight / modelHeight)
+                y: Math.min(canvasHeight, Math.max(0, Math.round(((point.y || 0) - band.top) * canvasHeight / band.height)))
             };
         }
 
         function modelPointFromCanvas(point) {
+            const band = pictureBand();
             return {
                 x: Math.round((point.x || 0) * modelWidth / canvasWidth),
-                y: Math.round((point.y || 0) * modelHeight / canvasHeight)
+                y: Math.round((point.y || 0) * band.height / canvasHeight + band.top)
             };
         }
 
@@ -425,7 +435,8 @@
             // canvasWidth/Height are sized to the actual video display area for each scale mode,
             // so this ratio always maps model pixels → canvas buffer pixels correctly.
             const scaleX = canvasWidth / modelWidth;
-            const scaleY = canvasHeight / modelHeight;
+            const band = pictureBand();
+            const scaleY = canvasHeight / band.height;
             ctx.lineWidth = 3;
             ctx.strokeStyle = '#facc15';
             ctx.fillStyle = '#facc15';
@@ -433,7 +444,7 @@
             ctx.beginPath();
             detectionList.forEach(function (detection) {
                 const x = detection.x * scaleX;
-                const y = detection.y * scaleY;
+                const y = (detection.y - band.top) * scaleY;
                 const w = detection.w * scaleX;
                 const h = detection.h * scaleY;
                 ctx.rect(x, y, w, h);
@@ -541,34 +552,27 @@
             });
         }
 
+        // Saves only the kind of zone on this tab, so saving exclusions does not
+        // put back an older area of interest, or the other way round.
         function saveZones() {
             const payload = {};
-            if (aoiPolygon && aoiPolygon.polygon && aoiPolygon.polygon.length >= 3) {
-                payload.aoi_polygon = toModelPolygon(aoiPolygon.polygon);
+            if (activeTab === 'aoi') {
+                const drawn = aoiPolygon && aoiPolygon.polygon && aoiPolygon.polygon.length >= 3;
+                payload.aoi_polygon = drawn ? toModelPolygon(aoiPolygon.polygon) : [];
                 payload.aoi = polygonBounds(payload.aoi_polygon);
             } else {
-                payload.aoi_polygon = [];
-            }
-
-            payload.exclude_polygons = excludePolygons.map(function (item, index) {
-                return {
-                    id: item.id || (index + 1),
-                    name: item.name || ('Exclude ' + (index + 1)),
-                    active: item.active !== false,
-                    polygon: toModelPolygon(item.polygon || [])
-                };
-            });
-            if (payload.exclude_polygons.length) {
-                payload.exclude = polygonBounds(payload.exclude_polygons[0].polygon);
+                payload.exclude_polygons = excludePolygons.map(function (item, index) {
+                    return {
+                        id: item.id || (index + 1),
+                        name: item.name || ('Exclude ' + (index + 1)),
+                        active: item.active !== false,
+                        polygon: toModelPolygon(item.polygon || [])
+                    };
+                });
             }
 
             saveSettings(payload, function () {
-                App.settings.aoi_polygon = payload.aoi_polygon;
-                if (payload.aoi)
-                    App.settings.aoi = payload.aoi;
-                App.settings.exclude_polygons = payload.exclude_polygons;
-                if (payload.exclude)
-                    App.settings.exclude = payload.exclude;
+                Object.assign(App.settings, payload);
                 showToast('Zone settings saved.', 'success');
             });
         }
@@ -763,13 +767,21 @@
                     App = data;
                     document.title = App.manifest.acapPackageConf.setup.friendlyName;
                     $('.acapName').text(App.manifest.acapPackageConf.setup.friendlyName);
-                    $('#settings_confidence').val(App.settings.confidence || 50);
+                    const confidence = App.settings.confidence || 50;
+                    if (!$('#settings_confidence option').filter(function () { return this.value === String(confidence); }).length)
+                        $('#settings_confidence').append($('<option>').val(confidence).text(confidence + '%'));
+                    $('#settings_confidence').val(confidence);
                     $('#settings_scaleMode').val(App.settings.scaleMode || 'balanced');
                     previousScaleMode = App.settings.scaleMode || 'balanced';
-                    setupView();
-                    initEditor();
                     pollStatus();
                     setInterval(pollStatus, 1000);
+                    if (!App.model) {
+                        // Still loading, or failed: the status says which
+                        setTimeout(function () { location.reload(); }, 15000);
+                        return;
+                    }
+                    setupView();
+                    initEditor();
                 },
                 error: function () {
                     showToast('The application is not responding.', 'danger');
