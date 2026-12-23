@@ -12,13 +12,14 @@ Classes: excavator, dump truck, wheel loader, truck, person, bulldozer,
 roller, mobile crane, tower crane, pump truck, concrete mixer, pile driver.
 
 ## Install
-1. Camera web UI -> Apps -> enable "Allow unsigned apps" (re-disable after).
-2. Install `HeavyX_<ver>_aarch64.eap`, start it.
-3. Open the app (Apps -> HeavyX -> Open) for the live HUD: follow-zone,
+1. Camera web UI -> Apps -> install `HeavyX_<ver>_aarch64.eap`, start it.
+   Release packages are signed; for one you built yourself, enable "Allow
+   unsigned apps" first and disable it again afterwards.
+2. Open the app (Apps -> HeavyX -> Open) for the live HUD: follow-zone,
    priority list, AOI editing on video, health lights, steering log.
 
 Steering ships **disabled** — enable it in the TRACK tab (PTZ cameras only).
-Requires AXIS OS 12.x on ARTPEC-9. On 2 GB devices, stop AXIS Object
+Requires AXIS OS 12.10.68 or a later 12.x on ARTPEC-9. On 2 GB devices, stop AXIS Object
 Analytics first (DLPU/RAM contention).
 
 ## Follow policy
@@ -29,12 +30,11 @@ overlays always cover all classes.
 
 ## Diagnostics
 - `/local/heavyx/status` — model/overlay/ptz health + live detections
-- `/local/heavyx/tracking.log` — per-second steering JSONL (size-capped)
+- `/local/heavyx/tracking` — per-second steering JSONL (size-capped)
 - Camera events: "HeavyX: <label>" per class + "HeavyX: Tracking" state
 
 ## Build
-`docker build -t heavyx-build . && docker cp` the .eap out (see ../..
-/scripts). Model swap = replace `app/model/model.tflite` + `labels.txt`,
+`./build.sh`. For a package Axis will sign, see the comment at the top of it. Model swap = replace `app/model/model.tflite` + `labels.txt`,
 rebuild (quantization constants are extracted at build time).
 
 ## Lineage & licenses

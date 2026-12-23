@@ -396,7 +396,9 @@
             const band = pictureBand();
             return {
                 x: Math.round((point.x || 0) * modelWidth / canvasWidth),
-                y: Math.round((point.y || 0) * band.height / canvasHeight + band.top)
+                // The top and bottom edge mean "all the way", padding included
+                y: point.y <= 0 ? 0 : point.y >= canvasHeight ? modelHeight
+                    : Math.round(point.y * band.height / canvasHeight + band.top)
             };
         }
 
@@ -552,27 +554,50 @@
             });
         }
 
-        // Saves only the kind of zone on this tab, so saving exclusions does not
-        // put back an older area of interest, or the other way round.
+        function currentAoi() {
+            const drawn = aoiPolygon && aoiPolygon.polygon && aoiPolygon.polygon.length >= 3;
+            return drawn ? toModelPolygon(aoiPolygon.polygon) : [];
+        }
+
+        function currentExclusions() {
+            return excludePolygons.map(function (item, index) {
+                return {
+                    id: item.id || (index + 1),
+                    name: item.name || ('Exclude ' + (index + 1)),
+                    active: item.active !== false,
+                    polygon: toModelPolygon(item.polygon || [])
+                };
+            });
+        }
+
+        // Saves what was changed on either tab, and only that, so an old page
+        // does not put back zones that were changed somewhere else since.
+        let savedAoi = '', savedExclusions = '';
+        function rememberZones() {
+            savedAoi = JSON.stringify(currentAoi());
+            savedExclusions = JSON.stringify(currentExclusions());
+        }
+
         function saveZones() {
+            if (!editor) {
+                showToast('The zones have not loaded yet.', 'warning');
+                return;
+            }
             const payload = {};
-            if (activeTab === 'aoi') {
-                const drawn = aoiPolygon && aoiPolygon.polygon && aoiPolygon.polygon.length >= 3;
-                payload.aoi_polygon = drawn ? toModelPolygon(aoiPolygon.polygon) : [];
+            if (JSON.stringify(currentAoi()) !== savedAoi) {
+                payload.aoi_polygon = currentAoi();
                 payload.aoi = polygonBounds(payload.aoi_polygon);
-            } else {
-                payload.exclude_polygons = excludePolygons.map(function (item, index) {
-                    return {
-                        id: item.id || (index + 1),
-                        name: item.name || ('Exclude ' + (index + 1)),
-                        active: item.active !== false,
-                        polygon: toModelPolygon(item.polygon || [])
-                    };
-                });
+            }
+            if (JSON.stringify(currentExclusions()) !== savedExclusions)
+                payload.exclude_polygons = currentExclusions();
+            if (!Object.keys(payload).length) {
+                showToast('No zones were changed.', 'info');
+                return;
             }
 
             saveSettings(payload, function () {
                 Object.assign(App.settings, payload);
+                rememberZones();
                 showToast('Zone settings saved.', 'success');
             });
         }
@@ -685,6 +710,7 @@
                 };
             });
 
+            rememberZones();
             renderAoiSummary();
             renderExcludeList();
             switchTab('aoi');
@@ -724,6 +750,8 @@
         }
 
         function pollForAcapRestart() {
+            // The old process keeps answering while it shuts down
+            const before = App.status && App.status.device && App.status.device.started;
             let attempts = 0;
             function poll() {
                 attempts += 1;
@@ -734,19 +762,20 @@
                     cache: false,
                     timeout: 3000,
                     success: function (status) {
-                        if (status && status.model && status.model.state) {
+                        if (status && status.model && status.model.state &&
+                            status.device && status.device.started !== before) {
                             showToast('ACAP restarted successfully. Refreshing page...', 'success');
                             setTimeout(function () {
                                 location.reload();
                             }, 1000);
-                        } else if (attempts < 30) {
+                        } else if (attempts < 90) {
                             setTimeout(poll, 2000);
                         } else {
                             showToast('ACAP restart timeout. Please refresh manually.', 'warning');
                         }
                     },
                     error: function () {
-                        if (attempts < 30) {
+                        if (attempts < 90) {
                             setTimeout(poll, 2000);
                         } else {
                             showToast('ACAP restart timeout. Please refresh manually.', 'warning');

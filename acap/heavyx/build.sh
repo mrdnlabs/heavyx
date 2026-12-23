@@ -1,37 +1,34 @@
 #!/bin/sh -eu
 
-# Usage: ./build.sh [--clean]
-# --clean: Force rebuild without cache (slower but ensures fresh build)
-# default: Use cache (faster, TensorFlow only downloaded once)
+# Usage: ./build.sh [--cached]
+# Builds HeavyX_<version>_aarch64.eap into this directory.
+#
+# Always a clean build unless --cached is given: BuildKit on WSL2 has served
+# stale layers, which quietly packaged old source.
+#
+# To build a package that Axis will sign, put your signing identity in
+# signing.env (not committed). Both values are shown on
+# https://www.axis.com/support/acap-signing once you are signed in:
+#   VENDOR=you@example.com
+#   VENDOR_ID=0123456789
 
-# Use docker if CRUNTIME is not set to something else (e.g. 'podman')
-CRUNTIME=${CRUNTIME:-docker}
-CACHE_FLAG=''
-if [ "${1:-}" = '--clean' ]; then
-	CACHE_FLAG='--no-cache'
-	echo 'Clean build (no cache) - TensorFlow will be downloaded'
-else
-	echo 'Cached build - reusing TensorFlow layer'
+CRUNTIME=${CRUNTIME:-docker}     # e.g. CRUNTIME=podman
+cd "$(dirname "$0")"
+
+CACHE=--no-cache
+[ "${1:-}" = '--cached' ] && CACHE=
+
+VENDOR='' VENDOR_ID=''
+[ -f signing.env ] && . ./signing.env
+if [ -z "$VENDOR_ID" ]; then
+	echo 'No signing.env: this package will work, but Axis will not sign it.'
 fi
 
-echo '
-=== Building Container image ==='
-$CRUNTIME build --progress=plain $CACHE_FLAG --build-arg CHIP=aarch64 . -t heavyx
+$CRUNTIME build --progress=plain $CACHE \
+	--build-arg VENDOR="$VENDOR" --build-arg VENDOR_ID="$VENDOR_ID" -t heavyx-build .
 
-echo '
-=== Extracting .eap file from container ==='
-CONTAINER_ID=$($CRUNTIME create heavyx)
-$CRUNTIME cp "$CONTAINER_ID":/opt/app ./build
-$CRUNTIME rm "$CONTAINER_ID"
-
-echo '
-=== Copying .eap file to current directory ==='
-cp -v ./build/*.eap .
-
-echo '
-=== Cleaning up build directory ==='
-rm -rf ./build
-
-echo '
-=== Build complete ==='
-ls -lh ./*.eap
+EAP=$($CRUNTIME run --rm heavyx-build sh -c 'ls HeavyX_*.eap')
+CONTAINER_ID=$($CRUNTIME create heavyx-build)
+$CRUNTIME cp "$CONTAINER_ID:/opt/app/$EAP" .
+$CRUNTIME rm "$CONTAINER_ID" >/dev/null
+ls -l "$EAP"

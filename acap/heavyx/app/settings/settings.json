@@ -3,7 +3,7 @@
     "confidence": 50,
     "scaleMode": "letterbox",
     "objectness": 0.25,
-    "nms": 0.05,
+    "nms": 0.1,
     "aoi": {
         "x1": 0,
         "y1": 0,

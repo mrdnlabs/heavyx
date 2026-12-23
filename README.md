@@ -23,8 +23,9 @@ roller, mobile crane, tower crane, pump truck, concrete mixer, pile driver.
 
 Grab `HeavyX_<ver>_aarch64.eap` from
 [Releases](https://github.com/mrdnlabs/heavyx/releases) →
-camera Apps page → enable "Allow unsigned apps" (re-disable after) →
-install → start → **Open**. Or:
+camera Apps page → install → start → **Open**. Releases from 1.7.0 on are
+signed by Axis, so "Allow unsigned apps" can stay off. When upgrading, stop the
+app first; settings are kept. Or:
 
 ```bash
 cd acap/heavyx && AXIS_USER=root AXIS_PASS=... ./install.sh <camera-ip>
@@ -32,7 +33,7 @@ cd acap/heavyx && AXIS_USER=root AXIS_PASS=... ./install.sh <camera-ip>
 
 Steering ships **disabled**; enable it in the HUD's TRACK tab (PTZ cameras
 only — fixed cameras run detection + overlay with steering cleanly off).
-Requires AXIS OS 12.x. On 2 GB devices stop AXIS Object Analytics first.
+Requires AXIS OS 12.10.68 or a later 12.x. On 2 GB devices stop AXIS Object Analytics first.
 
 ## Repo layout
 
@@ -71,9 +72,10 @@ uses its own env with current torch.
 
 ## Licenses
 
-Code: MIT (fork of [DetectX](https://github.com/pandosme/DetectX) by Fred
+Code: [MIT](LICENSE) (fork of [DetectX](https://github.com/pandosme/DetectX) by Fred
 Juhlin — see `acap/heavyx/NOTICE`). **Model weights are YOLOv5-derived
-(AGPL-3.0)**, trained on public construction datasets (some CC BY-NC) —
+(AGPL-3.0)**, trained on public construction datasets (some CC BY-NC) and, since 1.6.0,
+on photos from one test site —
 review obligations before commercial redistribution; the intended production
 path is retraining on customer site footage.
 

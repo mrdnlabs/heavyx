@@ -319,6 +319,8 @@ static void sd_fail(const char* why)
  * list images, so an image only becomes visible once it and its label are
  * complete. The other way round, an export could take an image without its
  * label, which training reads as "nothing here". */
+static pthread_mutex_t sd_files_lock = PTHREAD_MUTEX_INITIALIZER;   /* writing against clearing */
+
 static void sd_write_capture(const sd_job_t* job)
 {
     struct statvfs fs;
@@ -390,7 +392,9 @@ static void* sd_writer_main(void* arg)
         pthread_mutex_unlock(&sd_q_lock);
 
         /* Everything from here down is slow and deliberately off the main loop. */
+        pthread_mutex_lock(&sd_files_lock);
         sd_write_capture(&job);
+        pthread_mutex_unlock(&sd_files_lock);
         sd_job_free(&job);
     }
     return NULL;
@@ -509,10 +513,13 @@ static int delete_dir_contents(const char* dirpath)
 int sd_clear_directories(void)
 {
     char path[256];
+    pthread_mutex_lock(&sd_files_lock);
     snprintf(path, sizeof(path), "%s/images", SD_FOLDER);
     int ok = delete_dir_contents(path);
     snprintf(path, sizeof(path), "%s/labels", SD_FOLDER);
-    return delete_dir_contents(path) && ok;
+    ok = delete_dir_contents(path) && ok;
+    pthread_mutex_unlock(&sd_files_lock);
+    return ok;
 }
 
 /* ------------------------------------------------------------------
@@ -549,6 +556,18 @@ static int cmp_stem(const void* a, const void* b)
 static unsigned long long tar_padded(unsigned long long size)
 {
     return (size + 511) & ~511ULL;
+}
+
+/* Captures the card failed to read during an export. Left out from then on:
+ * the export ends at such a file, and without this every retry would too. */
+static char sd_unreadable[64][SD_STEM_MAX];
+static int  sd_unreadable_n = 0;
+
+static int sd_is_unreadable(const char* stem)
+{
+    for (int i = 0; i < sd_unreadable_n; i++)
+        if (strcmp(sd_unreadable[i], stem) == 0) return 1;
+    return 0;
 }
 
 sd_tar_plan* sd_tar_plan_create(const char* after, int count, int* total, int* remaining)
@@ -610,7 +629,7 @@ sd_tar_plan* sd_tar_plan_create(const char* after, int count, int* total, int* r
         const char* stem = stems[first + i];
         struct stat st;
         snprintf(path, sizeof(path), "%s/images/%s.jpg", SD_FOLDER, stem);
-        if (stat(path, &st) != 0 || access(path, R_OK) != 0)
+        if (sd_is_unreadable(stem) || stat(path, &st) != 0 || access(path, R_OK) != 0)
             continue;              /* vanished since the listing, or unreadable */
         sd_tar_entry* e = &plan->e[plan->n++];
         snprintf(e->stem, sizeof(e->stem), "%s", stem);
@@ -663,7 +682,7 @@ static void tar_header(unsigned char h[512], const char* name,
     h[155] = ' ';
 }
 
-/* A file that cannot be read in full any more ends the export: the client
+/* A file that cannot be read in full any more ends the export (returns -1): the client
  * sees fewer bytes than Content-Length promised and knows to retry, whereas
  * padding with zeros handed it a corrupt image that looked fine. */
 static int tar_put_file(sd_tar_write_fn write, void* ctx, unsigned char* buf,
@@ -671,7 +690,7 @@ static int tar_put_file(sd_tar_write_fn write, void* ctx, unsigned char* buf,
                         unsigned long long size, time_t mtime)
 {
     FILE* f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) return -1;
     tar_header(buf, name, size, mtime);
     if (!write(ctx, buf, 512)) {
         fclose(f);
@@ -685,7 +704,7 @@ static int tar_put_file(sd_tar_write_fn write, void* ctx, unsigned char* buf,
         if (from_file && fread(buf, 1, from_file, f) != from_file) {
             syslog(LOG_WARNING, "sd_export: cannot read %s\n", path);
             fclose(f);
-            return 0;
+            return -1;
         }
         memset(buf + from_file, 0, want - from_file);   /* padding to 512 */
         data -= from_file;
@@ -707,22 +726,24 @@ int sd_tar_plan_write(const sd_tar_plan* p, sd_tar_write_fn write, void* ctx)
     if (!buf) return 0;
     int ok = 1;
     char name[100], path[512];
-    for (int i = 0; ok && i < p->n; i++) {
+    for (int i = 0; ok > 0 && i < p->n; i++) {
         const sd_tar_entry* e = &p->e[i];
         snprintf(name, sizeof(name), "images/%s.jpg", e->stem);
         snprintf(path, sizeof(path), "%s/%s", SD_FOLDER, name);
         ok = tar_put_file(write, ctx, buf, bufsz, name, path, e->jpg_size, e->jpg_mtime);
-        if (ok && e->txt_size >= 0) {
+        if (ok > 0 && e->txt_size >= 0) {
             snprintf(name, sizeof(name), "labels/%s.txt", e->stem);
             snprintf(path, sizeof(path), "%s/%s", SD_FOLDER, name);
             ok = tar_put_file(write, ctx, buf, bufsz, name, path,
                               (unsigned long long)e->txt_size, e->txt_mtime);
         }
+        if (ok < 0 && sd_unreadable_n < 64)
+            memcpy(sd_unreadable[sd_unreadable_n++], e->stem, SD_STEM_MAX);
     }
-    if (ok) {
+    if (ok > 0) {
         memset(buf, 0, 1024);
         ok = write(ctx, buf, 1024);
     }
     free(buf);
-    return ok;
+    return ok > 0;
 }

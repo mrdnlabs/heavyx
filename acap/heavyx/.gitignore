@@ -56,3 +56,6 @@ dkms.conf
 
 build/
 *.log
+
+# Axis signing identity (an e-mail address): never commit
+signing.env

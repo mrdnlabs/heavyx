@@ -148,6 +148,7 @@ int 		ACAP_STATUS_Int(const char* group, const char* name);
 double 		ACAP_STATUS_Double(const char* group, const char* name);
 char* 		ACAP_STATUS_String(const char* group, const char* name);
 cJSON* 		ACAP_STATUS_Object(const char* group, const char* name);
+cJSON* 		ACAP_STATUS_Copy(const char* group, const char* name);	// caller frees
 
 // Status setters
 void		ACAP_STATUS_SetBool(const char* group, const char* name, int state);

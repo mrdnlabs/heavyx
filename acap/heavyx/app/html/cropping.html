@@ -697,7 +697,8 @@ function initializePage() {
             loadCroppingSettings();
         },
         error: function() {
-            showError('The application is not responding');
+            showToast('The application is not responding. Trying again.', 'warning');
+            setTimeout(initializePage, 5000);
         }
     });
 }
@@ -897,7 +898,12 @@ function saveSettings() {
     croppingSettings.http_username = $('#http_username').val();
     croppingSettings.http_password = $('#http_password').val();
     croppingSettings.http_token = $('#http_token').val();
-    croppingSettings.throttle = parseInt($('#throttle_interval').val());
+    const throttle = parseInt($('#throttle_interval').val(), 10);
+    if (!(throttle >= 100 && throttle <= 10000)) {
+        showToast('The throttle has to be between 100 and 10000 ms.', 'warning');
+        return;
+    }
+    croppingSettings.throttle = throttle;
     $.ajax({
         type: "POST",
         url: 'settings',

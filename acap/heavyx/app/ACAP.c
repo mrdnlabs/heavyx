@@ -26,6 +26,7 @@
 #include <gio/gio.h>
 #include <axsdk/axevent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "ACAP.h"
 
 // Logging macros
@@ -143,12 +144,22 @@ static int same_kind(const cJSON* a, const cJSON* b) {
     return (a->type & 0xFF) == (b->type & 0xFF);
 }
 
+static char merge_refused[200];   /* names of the values the last merge refused */
+
+static void refuse(const char* group, const char* name) {
+    size_t used = strlen(merge_refused);
+    snprintf(merge_refused + used, sizeof(merge_refused) - used, "%s%s%s%s", used ? ", " : "",
+             group, group[0] ? "." : "", name);
+    LOG_WARN("Settings: refused %s%s%s, wrong type\n", group, group[0] ? "." : "", name);
+}
+
 static void merge_settings(cJSON* target, const cJSON* update) {
+    merge_refused[0] = '\0';
     for (const cJSON* item = update ? update->child : NULL; item; item = item->next) {
         cJSON* current = item->string ? cJSON_GetObjectItem(target, item->string) : NULL;
         if (!current) continue;
         if (!same_kind(current, item)) {
-            LOG_WARN("Settings: ignored %s, wrong type\n", item->string);
+            refuse("", item->string);
             continue;
         }
         if (!cJSON_IsObject(current)) {
@@ -162,7 +173,7 @@ static void merge_settings(cJSON* target, const cJSON* update) {
             } else if (same_kind(existing, sub)) {
                 cJSON_ReplaceItemInObject(current, sub->string, cJSON_Duplicate(sub, 1));
             } else {
-                LOG_WARN("Settings: ignored %s.%s, wrong type\n", item->string, sub->string);
+                refuse(item->string, sub->string);
             }
         }
     }
@@ -342,6 +353,12 @@ ACAP_ENDPOINT_settings(const ACAP_HTTP_Response response, const ACAP_HTTP_Reques
             return;
         }
 
+        if (merge_refused[0]) {
+            char text[300];
+            snprintf(text, sizeof(text), "Not accepted, wrong kind of value: %s", merge_refused);
+            ACAP_HTTP_Respond_Error(response, 400, text);
+            return;
+        }
         ACAP_HTTP_Respond_Text(response, "Settings updated successfully");
         return;
     }
@@ -383,7 +400,7 @@ ACAP_Get_Config(const char* service) {
  *------------------------------------------------------------------*/
 
 static pthread_t http_thread;
-static int http_thread_running = 0; // Flag to track thread state
+static atomic_int http_thread_running = 0; // Flag to track thread state
 static pthread_mutex_t http_nodes_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
@@ -448,17 +465,16 @@ void ACAP_HTTP_Cleanup() {
 	if(!initialized)
 		return;
 
-    // Close the FastCGI socket
-    if (fcgi_sock != -1) {
-        close(fcgi_sock);
-        fcgi_sock = -1;
-    }
-
     // Stop the FastCGI thread
     if (http_thread_running) {
         http_thread_running = 0; // Signal the thread to stop
 		pthread_cancel(http_thread); // Request cancellation
         pthread_join(http_thread, NULL); // Wait for the thread to finish
+    }
+    // Only once the thread that uses it is gone
+    if (fcgi_sock != -1) {
+        close(fcgi_sock);
+        fcgi_sock = -1;
     }
     initialized = 0;
 }
@@ -600,12 +616,14 @@ void ACAP_HTTP_Process() {
     const char* pathOnly = get_path_without_query(uriString);
     ACAP_HTTP_Callback matching_callback = NULL;
 
+    pthread_mutex_lock(&http_nodes_mutex);   // nodes are still being added at startup
     for (int i = 0; i < http_node_count; i++) {
         if (strcmp(http_nodes[i].path, pathOnly) == 0) {
             matching_callback = http_nodes[i].callback;
             break;
         }
     }
+    pthread_mutex_unlock(&http_nodes_mutex);
 
     if (matching_callback) {
         matching_callback(&request, &requestData);
@@ -1031,6 +1049,16 @@ char* ACAP_STATUS_String(const char* group, const char* name) {
     return item && cJSON_IsString(item) ? item->valuestring : NULL;
 }
 
+/* A copy the caller owns: safe on any thread, unlike the two below and above */
+cJSON* ACAP_STATUS_Copy(const char* group, const char* name) {
+    pthread_mutex_lock(&status_mutex);
+    cJSON* groupObj = ACAP_STATUS_Group(group);
+    cJSON* item = groupObj ? cJSON_GetObjectItem(groupObj, name) : NULL;
+    cJSON* copy = item ? cJSON_Duplicate(item, 1) : NULL;
+    pthread_mutex_unlock(&status_mutex);
+    return copy;
+}
+
 cJSON* ACAP_STATUS_Object(const char* group, const char* name) {
     cJSON* groupObj = ACAP_STATUS_Group(group);
     if (!groupObj) {
@@ -1424,18 +1452,17 @@ cJSON* ACAP_DEVICE(void) {
 
 	response = ACAP_VAPIX_Get("param.cgi?action=list&group=root.Properties.Image.Resolution");
 	if( response ) {
-		items = SplitString( response, "=" );
-		if( items && cJSON_GetArraySize(items) == 2 ) {
-			cJSON* apiResolutions = SplitString( cJSON_GetArrayItem(items,1)->valuestring, "," );
-			cJSON_Delete(items);
-			if( apiResolutions && cJSON_GetArraySize(apiResolutions) > 4 ) {
+		cJSON* listed = SplitString( response, "=" );
+		if( listed && cJSON_GetArraySize(listed) == 2 ) {
+			cJSON* apiResolutions = SplitString( cJSON_GetArrayItem(listed,1)->valuestring, "," );
+			if( apiResolutions ) {
 				cJSON* resolution = apiResolutions->child;
 				while( resolution ) {
 					items = SplitString(resolution->valuestring,"x");
 					if( items && cJSON_GetArraySize(items) == 2 ) {
 						int w = atoi(cJSON_GetArrayItem(items,0)->valuestring);
 						int h = atoi(cJSON_GetArrayItem(items,1)->valuestring);
-						int a = (w*100)/h;
+						int a = h > 0 ? (w*100)/h : 0;
 						if( a == 177 )
 							cJSON_AddItemToArray(resolutions169, cJSON_CreateString(resolution->valuestring));
 						if( a == 133 )
@@ -1447,12 +1474,14 @@ cJSON* ACAP_DEVICE(void) {
 					}
 					if( items )
 						cJSON_Delete(items);
+					items = 0;
 					resolution = resolution->next;
 				}
-				if( apiResolutions )
-					cJSON_Delete(apiResolutions);
+				cJSON_Delete(apiResolutions);
 			}
 		}
+		if( listed )
+			cJSON_Delete(listed);
 		free(response);
 	}
 	return ACAP_DEVICE_Container;

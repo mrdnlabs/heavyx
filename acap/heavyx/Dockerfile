@@ -1,5 +1,7 @@
 ARG ARCH=aarch64
-ARG VERSION=12.8.0
+# The oldest SDK that can build a signable (schema v2) package. A newer one
+# raises the AXIS OS version cameras need: 12.11.1 refuses 12.11.118.
+ARG VERSION=12.10.0
 ARG UBUNTU_VERSION=24.04
 ARG REPO=docker.io/axisecp
 ARG SDK=acap-native-sdk
@@ -36,6 +38,16 @@ RUN mkdir -p lib include
 
 # Extract model parameters using TensorFlow (generates model_params.h)
 RUN . /opt/venv/bin/activate && python extract_model_params.py 'model/model.tflite'
+
+# Axis only signs packages whose manifest carries the signer's own vendor name
+# (the e-mail of their Axis account) and vendor ID. Those stay out of the
+# repository and are filled in here; build.sh reads them from signing.env.
+# Without them the package builds normally, but cannot be signed.
+ARG VENDOR=
+ARG VENDOR_ID=
+RUN if [ -n "$VENDOR" ] && [ -n "$VENDOR_ID" ]; then \
+        VENDOR="$VENDOR" VENDOR_ID="$VENDOR_ID" python3 -c "import json, os; p = 'manifest.json'; m = json.load(open(p)); m['acapPackageConf']['setup'].update(vendor=os.environ['VENDOR'], vendorId=os.environ['VENDOR_ID']); json.dump(m, open(p, 'w'), indent=4)"; \
+    fi
 
 # Build and package ACAP application with assets required by your app
 ARG CHIP=

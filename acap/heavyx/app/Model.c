@@ -49,7 +49,7 @@ static float quant = 1.0;
 static float quant_zero = 0;
 static float objectnessThreshold = 0.25;
 static float confidenceThreshold = 0.30;
-static float nms = 0.05;
+static float nms = 0.10;
 static int larodModelFd = -1;
 static larodConnection* conn = NULL;
 static larodModel* InfModel = NULL;
@@ -203,10 +203,12 @@ Model_Inference(VdoBuffer* image) {
 			ACAP_STATUS_SetString("output", "cropError", "HD preprocessing failed - crops unavailable");
 			ACAP_STATUS_SetNumber("output", "cropErrorTime", ACAP_DEVICE_Timestamp());
 			larodClearError(&error);
-			return 0;
+			/* Only this frame's picture is lost: detection does not need it */
+			original_rgb_buffer = 0;
+		} else {
+			original_rgb_buffer = (unsigned char*)ppOutputAddrHD;
 		}
-		original_rgb_buffer = (unsigned char*)ppOutputAddrHD;
-		fullframe_requested = 0;   /* request satisfied */
+		fullframe_requested = 0;   /* satisfied, or asked for again next time */
 	} else {
 		original_rgb_buffer = 0;
 	}
@@ -756,7 +758,7 @@ Model_Cleanup() {
 
 cJSON* Model_Setup(void) {
     larodError* error = NULL;
-    ACAP_STATUS_SetString("model", "status", "Model initialization failed. Check log file");
+    ACAP_STATUS_SetString("model", "status", "Loading model");
     ACAP_STATUS_SetBool("model", "state", 0);
 
     // ==== RUNTIME MODEL INTROSPECTION ====
@@ -787,7 +789,9 @@ cJSON* Model_Setup(void) {
      * when the app starts before the web server at boot -- not that this is
      * some other chip. Falling through would quietly run the model on the CPU
      * until the next restart, so fail instead and let the app retry. */
-    if (platform && strcmp(platform, "Unknown") == 0) {
+    const char* serial = ACAP_DEVICE_Prop("serial");
+    if (platform && strcmp(platform, "Unknown") == 0 &&
+        (!serial || strcmp(serial, "000000000000") == 0)) {
         LOG_WARN("%s: Camera did not report its platform yet\n", __func__);
         ACAP_STATUS_SetString("model", "error", "Camera not ready - platform unknown");
         Model_Cleanup();
@@ -892,6 +896,16 @@ cJSON* Model_Setup(void) {
         LOG_WARN("%s: Not a YOLOv5 model (input %ux%ux%u, output %u x %d)\n", __func__,
                  modelWidth, modelHeight, channels, boxes, stride);
         ACAP_STATUS_SetString("model", "error", "Unsupported model shape");
+        if (strcmp(activeModelPath, CUSTOM_MODEL_PATH) == 0) {
+            /* It would fail the same way at every start: put it aside, so the
+             * next one runs the built-in model. */
+            char from[256], to[256];
+            snprintf(from, sizeof(from), "%s%s", ACAP_FILE_AppPath(), CUSTOM_MODEL_PATH);
+            snprintf(to, sizeof(to), "%s%s", ACAP_FILE_AppPath(), MODEL_REJECTED_PATH);
+            rename(from, to);
+            if (ACAP_FILE_Exists(CUSTOM_LABELS_PATH))
+                ACAP_FILE_Delete(CUSTOM_LABELS_PATH);
+        }
         larodDestroyTensors(conn, &tempInputTensors, inputs, NULL);
         larodDestroyTensors(conn, &tempOutputTensors, outputs, NULL);
         Model_Cleanup();
@@ -939,6 +953,12 @@ cJSON* Model_Setup(void) {
         cJSON* nmsItem = cJSON_GetObjectItem(settings, "nms");
         if (nmsItem) {
             nms = nmsItem->valuedouble;
+            /* 0.05 was the default while iou() was wrong, and is in the saved
+             * settings of every camera set up before 1.7.0. With the correct
+             * formula it drops real machines that merely touch: on 168 held-out
+             * site photos 0.10 finds more of every class than before, with no
+             * more false boxes (0.05 found 47 trucks, 0.10 found 52). */
+            if (nms > 0.049 && nms < 0.051) nms = 0.10;
         }
 
         // Read objectness threshold

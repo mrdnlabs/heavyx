@@ -25,6 +25,7 @@
 #include <gmodule.h>
 #include <syslog.h>
 
+#include "vdo-error.h"
 #include "vdo-map.h"
 #include <vdo-channel.h>
 

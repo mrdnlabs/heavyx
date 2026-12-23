@@ -109,7 +109,13 @@ static void update_events(const cJSON* detections, const cJSON* settings) {
     static double last_frame = 0, frame_ms = 0;
     if (last_frame > 0) {
         double dt = now - last_frame;
-        frame_ms = frame_ms > 0 ? frame_ms * 0.9 + dt * 0.1 : dt;
+        if (dt > window_ms && dt > 3 * frame_ms) {
+            /* A pause, not a frame: what was seen before it is out of date */
+            for (int i = 0; i < eventsCache_len; ++i)
+                memset(eventsCache[i].rolling, 0, sizeof(eventsCache[i].rolling));
+        } else {
+            frame_ms = frame_ms > 0 ? frame_ms * 0.9 + dt * 0.1 : dt;
+        }
     }
     last_frame = now;
     int window = frame_ms > 0 ? (int)(window_ms / frame_ms + 0.5) : MAX_ROLLING;

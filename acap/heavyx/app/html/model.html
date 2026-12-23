@@ -318,7 +318,14 @@
 
         function renderModelInfo(info) {
             var isCustom = info.customModel;
-            $('#restore-model-btn').toggle(!!(info.customModel || info.customLabels));
+            // "uploaded" also covers an uploaded file the app could not use
+            $('#restore-model-btn').toggle(!!info.uploaded);
+            if (info.uploaded && !isCustom && info.modelWidth)
+                showToast('The uploaded model could not be loaded, so the built-in one is running. Upload another file or restore the built-in model.', 'warning');
+            if (info.rejected)
+                showToast('The last uploaded model does not fit this app and was set aside.', 'warning');
+            if (!info.modelWidth)
+                showToast('No model is running yet: ' + (info.error || 'it is still loading') + '.', 'warning');
             if (isCustom) {
                 $('#info-model-source').html('<span style="background:#dbeafe;color:#1d4ed8;padding:2px 10px;border-radius:999px;font-size:.85rem;font-weight:600">Custom Model</span>');
             } else {
@@ -395,22 +402,31 @@
         }
 
         function waitForRestart() {
+            // The old process keeps answering while it shuts down
+            const before = appData && appData.status && appData.status.device && appData.status.device.started;
+            let polls = 0;
             setTimeout(function poll() {
                 $.ajax({
                     type: 'GET',
-                    url: 'app',
+                    url: 'status',
                     dataType: 'json',
                     cache: false,
-                    timeout: 2500,
+                    timeout: 5000,
                     success: function (data) {
-                        // It answers before the model has loaded
-                        if (data.model) location.reload(); else setTimeout(poll, 3000);
+                        const fresh = data.device && data.device.started !== before;
+                        if (fresh && data.model && data.model.state) {
+                            location.reload();
+                            return;
+                        }
+                        if (fresh && data.model && data.model.error && polls++ % 10 === 0)
+                            showToast('Not running yet: ' + data.model.error, 'warning');
+                        setTimeout(poll, 3000);
                     },
                     error: function () {
-                        setTimeout(poll, 1500);
+                        setTimeout(poll, 3000);
                     }
                 });
-            }, 5000);
+            }, 3000);
         }
 
         $(function () {

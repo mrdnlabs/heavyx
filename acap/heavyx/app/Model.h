@@ -24,6 +24,9 @@ extern "C" {
  */
 cJSON* Model_Setup(void);
 
+/** Where an uploaded model that cannot work with this app is set aside. */
+#define MODEL_REJECTED_PATH "localdata/model.rejected"
+
 /**
  * @brief Perform inference on a captured video frame and return detected objects.
  *

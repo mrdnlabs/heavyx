@@ -76,6 +76,10 @@ static pthread_mutex_t config_mutex = PTHREAD_MUTEX_INITIALIZER;
  * which it holds across DNS lookups while reconnecting: with the network down
  * every frame waited for that, and detection stalled for seconds at a time. */
 static atomic_int online = 0;
+/* Guards the values in MQTTSettings that publishing reads: Paho's callback
+ * thread publishes too. Held only to copy or replace them, never across a call
+ * into the library. */
+static pthread_mutex_t values_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Private function prototypes
 static int MQTT_SetupClient();
@@ -164,7 +168,8 @@ MQTT_Connect() {
     }
     
     // Fixed password validation bug - was checking user_item instead of password_item
-    if (password_item && password_item->valuestring && strlen(password_item->valuestring)) {
+    // MQTT 3.1.1 has no password without a user name: brokers just hang up on it
+    if (conn_opts.username && password_item && password_item->valuestring && strlen(password_item->valuestring)) {
         conn_opts.password = password_item->valuestring;
     }
 
@@ -347,11 +352,15 @@ MQTT_Publish(const char *topic, const char *payload, int qos, int retained) {
         return 0;
     }
 
-    char *preTopic = cJSON_GetObjectItem(MQTTSettings, "preTopic") ? 
-                     cJSON_GetObjectItem(MQTTSettings, "preTopic")->valuestring : NULL;
+    char preTopic[128] = "";
+    pthread_mutex_lock(&values_mutex);
+    cJSON* prefix = cJSON_GetObjectItem(MQTTSettings, "preTopic");
+    if (prefix && cJSON_IsString(prefix))
+        snprintf(preTopic, sizeof(preTopic), "%s", prefix->valuestring);
+    pthread_mutex_unlock(&values_mutex);
     char fullTopic[256];
     
-    if (preTopic && strlen(preTopic) > 0) {
+    if (preTopic[0]) {
         int result = snprintf(fullTopic, sizeof(fullTopic), "%s/%s", preTopic, topic);
         if (result >= sizeof(fullTopic)) {
             LOG_WARN("%s: Topic too long (truncated)\n", __func__);
@@ -398,6 +407,7 @@ MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
         return 0;
     }
     
+    pthread_mutex_lock(&values_mutex);
     cJSON* additional = cJSON_GetObjectItem(MQTTSettings, "payload");
     if(additional) {
         // Fixed: Proper NULL checking
@@ -411,7 +421,8 @@ MQTT_Publish_JSON(const char *topic, cJSON *payload, int qos, int retained) {
             cJSON_AddStringToObject(publish, "location", location_item->valuestring);
         }
     }
-    
+    pthread_mutex_unlock(&values_mutex);
+
     const char* serial = ACAP_DEVICE_Prop("serial");
     if (serial) {
         cJSON_AddStringToObject(publish, "serial", serial);
@@ -740,76 +751,109 @@ MQTT_Load_Settings() {
     return 1;
 }
 
-/* A request from the web UI, carried out on the main loop: publishing happens
- * there, using the client and settings that this frees and replaces. */
+/* A request from the web UI. The client is used by the main loop, so it is
+ * taken away there; saying goodbye and destroying it can wait for the network
+ * (the library holds its lock during DNS lookups), so that part runs on the
+ * HTTP thread; and the new settings are applied on the main loop again. */
 typedef struct {
     int disconnect;
     cJSON* settings;      /* NULL for disconnect */
+    MQTTAsync old;        /* the client to get rid of */
     int code;             /* 200, or an HTTP error */
     const char* message;
 } MqttRequest;
 
 static void replace_item(cJSON* target, const cJSON* item) {
+    pthread_mutex_lock(&values_mutex);
     cJSON* current = cJSON_GetObjectItem(target, item->string);
-    if (!current) return;
-    if (cJSON_IsString(current) && !cJSON_IsString(item)) return;
-    cJSON_ReplaceItemInObject(target, item->string, cJSON_Duplicate(item, 1));
+    if (current && (!cJSON_IsString(current) || cJSON_IsString(item)))
+        cJSON_ReplaceItemInObject(target, item->string, cJSON_Duplicate(item, 1));
+    pthread_mutex_unlock(&values_mutex);
+}
+
+/* Main loop: from here on nothing publishes through the old client. */
+static void mqtt_detach(void* data) {
+    MqttRequest* req = data;
+    if (online && connectionCallback) connectionCallback(MQTT_DISCONNECTING);
+    req->old = mqtt_client;
+    mqtt_client = NULL;
+    online = 0;
+}
+
+/* Any thread. Gives the goodbye message a moment to leave: without it the
+ * broker keeps showing the camera as connected. */
+static void mqtt_release(MQTTAsync client) {
+    if (!client) return;
+    if (mqtt.isConnected(client)) {
+        MQTTAsync_disconnectOptions opts = MQTTAsync_disconnectOptions_initializer;
+        opts.timeout = 1000;
+        if (mqtt.disconnect(client, &opts) == MQTTASYNC_SUCCESS)
+            for (int i = 0; i < 20 && mqtt.isConnected(client); i++)
+                usleep(100000);
+    }
+    mqtt.destroy(&client);
 }
 
 static void mqtt_apply(void* data) {
     MqttRequest* req = data;
     req->code = 200;
+    online = 0;           /* a reconnect may have slipped in before the release */
     pthread_mutex_lock(&config_mutex);
 
     if (req->disconnect) {
-        if (connectionCallback) connectionCallback(MQTT_DISCONNECTING);
-        cJSON* connect = cJSON_GetObjectItem(MQTTSettings, "connect");
-        if (connect) cJSON_ReplaceItemInObject(MQTTSettings, "connect", cJSON_CreateFalse());
+        cJSON* off = cJSON_CreateFalse();
+        off->string = strdup("connect");
+        replace_item(MQTTSettings, off);
+        cJSON_Delete(off);
         ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
-        MQTT_Disconnect();
-        /* Also ends the automatic reconnecting of a client that never got through */
-        if (mqtt_client) mqtt.destroy(&mqtt_client);
-        mqtt_client = NULL;
         ACAP_STATUS_SetString("mqtt","status","Disconnected");
         ACAP_STATUS_SetBool("mqtt","connected",0);
         req->message = "Disconnected";
-        goto done;
+        pthread_mutex_unlock(&config_mutex);
+        return;
     }
 
-    cJSON* payload = cJSON_GetObjectItem(req->settings, "payload");
-    if (payload) {
-        cJSON* own = cJSON_GetObjectItem(MQTTSettings, "payload");
-        for (cJSON* item = payload->child; own && item; item = item->next)
-            replace_item(own, item);
-        ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
-        req->message = "Payload updated";
-        goto done;
-    }
-
-    /* Always a fresh client: TLS, credentials and address are fixed when it is
-     * created, and its callback thread must be gone before settings change. */
-    if (mqtt_client) {
-        MQTT_Disconnect();
-        mqtt.destroy(&mqtt_client);
-        mqtt_client = NULL;
-    }
     for (cJSON* item = req->settings->child; item; item = item->next)
         replace_item(MQTTSettings, item);
-    if (!ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings)) {
-        req->code = 500;
-        req->message = "Failed to save settings";
-    } else if (!MQTT_libHandle || !MQTT_SetupClient()) {
+    int saved = ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
+    /* Connect even if saving failed, rather than leave it disconnected */
+    if (!MQTT_libHandle || !MQTT_SetupClient()) {
         req->code = 500;
         req->message = "Reinitialization failed";
     } else if (!MQTT_Connect()) {
         req->code = 500;
         req->message = "Error initializing connection";
+    } else if (!saved) {
+        req->code = 500;
+        req->message = "Connecting, but the settings could not be saved";
     } else {
         req->message = "Connecting";
     }
-
-done:
     pthread_mutex_unlock(&config_mutex);
+}
+
+/* Name and location only: no need to disturb the connection */
+static void mqtt_apply_payload(void* data) {
+    MqttRequest* req = data;
+    pthread_mutex_lock(&config_mutex);
+    cJSON* own = cJSON_GetObjectItem(MQTTSettings, "payload");
+    cJSON* payload = cJSON_GetObjectItem(req->settings, "payload");
+    for (cJSON* item = payload->child; own && item; item = item->next)
+        replace_item(own, item);
+    int saved = ACAP_FILE_Write("localdata/mqtt.json", MQTTSettings);
+    req->code = saved ? 200 : 500;
+    req->message = saved ? "Payload updated" : "Failed to save settings";
+    pthread_mutex_unlock(&config_mutex);
+}
+
+/* HTTP thread. Returns 0 if the app is not ready. */
+static int mqtt_carry_out(MqttRequest* req) {
+    if (req->settings && cJSON_GetObjectItem(req->settings, "payload"))
+        return ACAP_Run_On_Main(mqtt_apply_payload, req);
+    if (!ACAP_Run_On_Main(mqtt_detach, req))
+        return 0;
+    mqtt_release(req->old);
+    return ACAP_Run_On_Main(mqtt_apply, req);
 }
 
 static void
@@ -841,7 +885,7 @@ MQTT_HTTP_callback(const ACAP_HTTP_Response response, const ACAP_HTTP_Request re
     }
     if (!MQTTSettings) {
         ACAP_HTTP_Respond_Error(response, 500, "MQTT not initialized");
-    } else if (!ACAP_Run_On_Main(mqtt_apply, &req)) {
+    } else if (!mqtt_carry_out(&req)) {
         ACAP_HTTP_Respond_Error(response, 503, "The app is still starting. Try again shortly.");
     } else if (req.code == 200) {
         ACAP_HTTP_Respond_Text(response, req.message);

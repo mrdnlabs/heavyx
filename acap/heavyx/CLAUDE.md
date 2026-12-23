@@ -31,7 +31,7 @@ rebuild. Trained via the repo-root `scripts/` pipeline.
   (capture → `Model_Inference` → filters → hook). HeavyX hook at the end:
   `OVERLAY_Update()` + `PTZ_Feed()` before `Output()`. Error paths reschedule
   after 2 s (fork fix — upstream died permanently).
-- `app/PTZ.c` (fork) — 1 Hz steering tick on the main loop. Settings-driven
+- `app/PTZ.c` (fork) — 5 Hz steering tick (`ptz.tickHz`) on the main loop. Settings-driven
   priority (`ptz.priority`: order = precedence, inclusion = followable),
   margin zoom + edge-touch rule, EMA (`ptz.emaAlpha`), sticky/loss handling.
   VAPIX via `ACAP_VAPIX_Get()` (D-Bus service account, 127.0.0.12 + Basic).
@@ -42,8 +42,9 @@ rebuild. Trained via the repo-root `scripts/` pipeline.
   boxes (class-group colors) + ARGB32 overlay for label text and a stats
   footer. Callbacks run on the main loop. Non-fatal if overlay engine absent.
 - `app/MAP.h` (fork) — model→video coordinate mapping (stretch/crop/
-  letterbox), mirrored in JS in `html/index.html`. Three places must stay in
-  sync: MAP.h, Model.c geometry, index.html mapModelToPct.
+  letterbox), mirrored in JS in `html/index.html`. Four places must stay in
+  sync: MAP.h, Model.c geometry, index.html mapModelToPct, classic.html
+  pictureBand.
 - Upstream modules unchanged in role: `ACAP.c` (wrapper: HTTP FastCGI on its
   own pthread, settings persistence with KEY-MUST-EXIST merge, status,
   events, VAPIX), `Model.c` (larod), `Video.c` (VDO YUV), `Output.c` (MQTT/
@@ -83,7 +84,8 @@ model/mqtt/advanced/cropping/crops/about/certificate).
 ## Endpoints (all admin, FastCGI, at /local/heavyx/)
 
 app · settings · status · model · mqtt · certs · crops · sd_download ·
-sd_clear · tracking (JSONL steering log; `?old=1` for the rotation)
+sd_clear · tracking (JSONL steering log; `?old=1` for the rotation) ·
+ptzhold (POST `?seconds=N` pauses steering)
 
 `sd_download` streams a tar straight off the SD card, paged by
 `?after=<stem>&count=N` (chain via the `X-HeavyX-Last`/`X-HeavyX-Remaining`

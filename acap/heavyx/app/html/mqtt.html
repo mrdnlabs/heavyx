@@ -338,32 +338,7 @@ $(document).ready(function() {
 		}
 	});
 
-    $.ajax({
-        type: "GET",
-        url: 'mqtt',
-        dataType: 'json',
-        cache: false,
-        success: function(mqtt) {
-			$('#mqtt_address').val(mqtt.address);
-			$('#mqtt_port').val(mqtt.port);
-			$('#mqtt_user').val(mqtt.user);
-			$('#mqtt_password').val(mqtt.password);
-			$('#mqtt_preTopic').val(mqtt.preTopic);
-			$('#payload_name').val(mqtt.payload.name);
-			$('#payload_location').val(mqtt.payload.location);
-			if( mqtt.tls === false ) {
-				$("#mqtt_tls").val("none");
-			} else {
-				if( mqtt.verify )
-					$("#mqtt_tls").val("verify");
-				else
-					$("#mqtt_tls").val("noverify");
-			}
-        },
-        error: function(response) {
-			showToast("No MQTT settings",'warning');
-        }
-    });
+    loadSettings();
 
     // Status polling interval
 	setInterval(function() {
@@ -384,6 +359,34 @@ $(document).ready(function() {
     }, 2000);
 
 });
+
+// Connecting posts the whole form, so it has to be filled in first: while the
+// app was still loading, blanks would have replaced the address and password.
+var formLoaded = false;
+function loadSettings() {
+	$.ajax({
+		type: "GET",
+		url: 'mqtt',
+		dataType: 'json',
+		cache: false,
+		success: function(mqtt) {
+			$('#mqtt_address').val(mqtt.address);
+			$('#mqtt_port').val(mqtt.port);
+			$('#mqtt_user').val(mqtt.user);
+			$('#mqtt_password').val(mqtt.password);
+			$('#mqtt_preTopic').val(mqtt.preTopic);
+			$('#payload_name').val(mqtt.payload.name);
+			$('#payload_location').val(mqtt.payload.location);
+			$("#mqtt_tls").val(!mqtt.tls ? "none" : mqtt.verify ? "verify" : "noverify");
+			formLoaded = true;
+		},
+		error: function() { setTimeout(loadSettings, 3000); }
+	});
+}
+function canSend() {
+	if (!formLoaded) showToast("The settings have not loaded yet. Try again in a moment.", "warning");
+	return formLoaded;
+}
 
 // Function to update button state
 function updateButtonState(mqtt) {
@@ -406,6 +409,7 @@ function updateButtonState(mqtt) {
 
 // Connect button click handler
 $("#connect").click(function() {
+	if (!canSend()) return;
 	const button = $(this);
 	const isConnected = button.hasClass("btn-danger");
 
@@ -453,7 +457,7 @@ $("#connect").click(function() {
 			data: { json: JSON.stringify(settings) },
 			dataType: 'text',
 			success: function(response) {
-				showToast("Updated and connected","success");
+				showToast("Saved. Connecting...","success");
 			},
 			error: function(response) {
 				if( settings.tls === true && settings.verify === true ) {
@@ -469,6 +473,7 @@ $("#connect").click(function() {
 });
 
 $("#update_payload").click(function() {
+	if (!canSend()) return;
 	var settings = {
 		payload: {
 			name: $('#payload_name').val(),

@@ -117,8 +117,8 @@ background:#0a0a0a;transition:left .2s}
        padding:10px 16px;align-items:center;gap:12px;flex-wrap:wrap">
     <div style="width:8px;height:8px;background:var(--fail);animation:hxPulse 1.2s infinite;flex:none"></div>
     <div style="flex:1;min-width:200px;font:500 11.5px/1.5 'Archivo',sans-serif;color:#f5d9d4">
-      <b class="mono" style="font-size:11px;letter-spacing:.1em;color:#f0a094">MODEL INITIALIZATION FAILED</b>
-      — <span id="faultmsg">the model did not load on the DLPU.</span> Detection, events and steering are stopped; the stream is unaffected.
+      <b class="mono" style="font-size:11px;letter-spacing:.1em;color:#f0a094">DETECTION STOPPED</b>
+      — <span id="faultmsg">the model did not load.</span> Events and steering are stopped too; the stream is unaffected.
     </div>
     <div style="display:flex;gap:8px;flex:none">
       <button class="smallbtn" onclick="restartApp()">RESTART APP</button>
@@ -348,7 +348,7 @@ var S = {
   app: null, settings: null, modelCfg: null, device: null,
   status: null, dets: [], tab: "TRACK", drawer: window.innerWidth >= 760,
   aoiEdit: false, aoiBackup: null, aoiPoints: [], dragging: null,
-  spark: [], cmdlog: [], lastLoggedCmd: null,
+  spark: [], cmdlog: [], lastLoggedCmd: null, saving: 0, quietUntil: 0,
   displayOrder: null, enabledSet: null, allLabels: []
 };
 var $ = function (id) { return document.getElementById(id); };
@@ -433,16 +433,47 @@ function saveSettings(partial) {
    so a page left open for hours cannot bring back old values -- it used to
    post its whole copy, and moving a slider could switch steering back on. */
 function saveGroup(name, mut) {
-  var before = (S.settings && S.settings[name]) || {};
+  if (!S.app) { notice("Still loading. Try again in a moment."); return Promise.resolve(false); }
+  var before = S.settings[name] || {};
   var after = JSON.parse(JSON.stringify(before)), changed = {}, n = 0;
   mut(after);
   Object.keys(after).forEach(function (k) {
     if (JSON.stringify(after[k]) !== JSON.stringify(before[k])) { changed[k] = after[k]; n++; }
   });
+  if (!n) return Promise.resolve(true);
   S.settings[name] = after;
   var body = {}; body[name] = changed;
-  return n ? saveSettings(body) : Promise.resolve(true);
+  S.saving++;
+  return saveSettings(body).then(function (ok) {
+    S.saving--; S.quietUntil = Date.now() + 1500;
+    if (!ok) {
+      /* Show what the app still has. Keeping the new value here made a second
+         try look like "no change", and nothing was sent. */
+      var now = S.settings[name];
+      Object.keys(changed).forEach(function (k) {
+        if (JSON.stringify(now[k]) !== JSON.stringify(changed[k])) return;
+        if (before[k] === undefined) delete now[k]; else now[k] = before[k];
+      });
+      renderControls();
+    }
+    return ok;
+  });
 }
+/* Pick up changes made elsewhere: another tab, the other pages, a script. */
+function refreshSettings() {
+  var el = document.activeElement;
+  var busy = !S.app || S.saving || S.dragging || S.aoiEdit || document.hidden ||
+             (el && el.tagName === "INPUT" && el.type !== "checkbox");
+  if (busy) return;
+  jget("app").then(function (app) {
+    if (S.saving || S.dragging || S.aoiEdit || !app.settings) return;
+    if (JSON.stringify([app.settings, app.mqtt]) === JSON.stringify([S.settings, S.app.mqtt])) return;
+    S.app = app; S.settings = app.settings;
+    renderControls(); loadAoiFromSettings();
+  }).catch(function () {});
+}
+setInterval(refreshSettings, 20000);
+document.addEventListener("visibilitychange", refreshSettings);
 function savePtz(mut) { return saveGroup("ptz", mut); }
 /* Manual override. Pause/resume go through the ptzhold endpoint (POST), the
    same one a VMS button or an Axis event rule can call. */
@@ -565,39 +596,47 @@ function renderZone() {
   if ($("parkOn")) $("parkOn").checked = !!z.parkEnabled;
 }
 function restartApp() {
+  var before = S.status && S.status.device && S.status.device.started;
   request("/axis-cgi/applications/control.cgi?action=restart&package=heavyx").catch(function () {});
   notice("Restarting. The model takes a minute or two to load, then this page reloads.");
   /* Everything on this page depends on the model's geometry, so start over
-     once it is back rather than mix old and new. */
+     once the new process has loaded it. The old one keeps answering for a
+     while as it shuts down, hence the comparison of start times. */
   setTimeout(function wait() {
     jget("status").then(function (st) {
-      if (st.model && st.model.state === true) location.reload();
+      if (st.device && st.device.started !== before && st.model && st.model.state === true) location.reload();
       else setTimeout(wait, 3000);
     }).catch(function () { setTimeout(wait, 3000); });
-  }, 6000);
+  }, 3000);
 }
 
 /* ============ boot ============ */
 function boot() {
   jget("app").then(function (app) {
-    S.app = app; S.settings = app.settings || {};
-    S.modelCfg = (app.model) ? app.model : null;
-    S.device = app.device || {};
-    var m = S.modelCfg || {};
-    $("devline").textContent =
-      ((S.status && S.status.ptz && S.status.ptz.supported) ? "PTZ FOLLOW · " : "DETECT · ") +
-      (S.device.model || "AXIS");
-    $("modelLine").textContent = "MODEL " + (m.classes || "?") + " classes · " +
-      (m.modelWidth || "?") + "px · " + ((S.settings.modelDescription || "").slice(0, 24) || "baked-in");
-    S.allLabels = (m.labels || []).slice();
-    initFromSettings();
-    startVideo();
-    /* The app answers before its model has loaded; without the model's
-       geometry nothing here lines up, so ask again until it is there. */
+    /* The app answers before its model has loaded, and without the model's
+       geometry nothing here lines up. Show what there is, then keep asking;
+       only the arrival of the model redraws, so edits in between survive. */
+    if (!S.app || app.model) {
+      S.app = app; S.settings = app.settings || {};
+      S.modelCfg = app.model || null;
+      S.device = app.device || {};
+      var m = S.modelCfg || {};
+      $("devline").textContent =
+        ((S.status && S.status.ptz && S.status.ptz.supported) ? "PTZ FOLLOW · " : "DETECT · ") +
+        (S.device.model || "AXIS");
+      $("modelLine").textContent = "MODEL " + (m.classes || "?") + " classes · " +
+        (m.modelWidth || "?") + "px · " + ((S.settings.modelDescription || "").slice(0, 24) || "baked-in");
+      S.allLabels = (m.labels || []).slice();
+      renderControls();
+      loadBurnResolutions();
+      loadAoiFromSettings();
+      startVideo();
+    }
     if (!S.modelCfg) setTimeout(boot, 3000);
   }).catch(function () { setTimeout(boot, 2000); });
 }
-function initFromSettings() {
+/* Everything that shows a setting, except the zone on the video */
+function renderControls() {
   var st = S.settings;
   $("thRange").value = st.confidence != null ? st.confidence : 50;
   $("thLbl").textContent = $("thRange").value + "%";
@@ -611,7 +650,7 @@ function initFromSettings() {
   renderSpeedZones(spd);
   renderZone();
   renderManual();
-  loadBurnResolutions();
+  renderBurn();
   var prio = (ptz.priority || []).slice();
   S.enabledSet = new Set(prio);
   S.displayOrder = prio.concat(S.allLabels.filter(function (l) { return prio.indexOf(l) < 0; }));
@@ -620,7 +659,6 @@ function initFromSettings() {
   renderScaleBtns();
   renderSpeedBtns();
   renderAoiSummary();
-  loadAoiFromSettings();
   renderOutput();
 }
 
@@ -678,7 +716,7 @@ function pollStatus() {
     S.spark.push(S.dets.length); if (S.spark.length > 60) S.spark.shift();
     var zl = $("zoneLive"), p = st.ptz || {};
     /* Steering may have been switched from another page or by a script */
-    if (p.supported && p.state && S.settings && S.settings.ptz)
+    if (p.supported && p.state && S.settings && S.settings.ptz && !S.saving && Date.now() > S.quietUntil)
       S.settings.ptz.enabled = p.state !== "disabled";
     var known = typeof p.pan === "number";
     if (zl) {
@@ -712,7 +750,9 @@ function render() {
   var model = st.model || {};
   var overlay = st.overlay || {};
   var ptz = st.ptz || {};
-  var fault = model.state === false;
+  var loading = model.state === false && model.status === "Loading model";
+  var fault = model.state === false && !loading;
+  if (model.state === false) S.dets = [];      /* the last boxes would look live */
   var supported = !!ptz.supported;
   var enabled = S.settings && S.settings.ptz && S.settings.ptz.enabled;
   var tracking = ptz.state === "tracking";
@@ -732,7 +772,7 @@ function render() {
 
   /* fault bar */
   $("faultbar").style.display = fault ? "flex" : "none";
-  if (fault) $("faultmsg").textContent = model.status || "model failed";
+  if (fault) $("faultmsg").textContent = (model.status || "model failed") + (model.error ? ": " + model.error : "") + ". The app keeps trying.";
 
   /* boxes */
   var th = +($("thRange").value);
@@ -775,6 +815,7 @@ function render() {
   /* target plate */
   var eyebrow, title, meta, col = "var(--accent)";
   if (fault) { eyebrow = "DETECTION STOPPED"; title = "no detections"; meta = "MODEL OFFLINE — SEE BANNER"; col = "#f0a094"; }
+  else if (loading) { eyebrow = "LOADING MODEL"; title = "please wait"; meta = "THIS TAKES A MINUTE OR TWO"; }
   else if (!supported) {
     eyebrow = "DETECT ONLY"; col = "var(--accent)";
     title = S.dets.length ? S.dets[0].label : "no machinery";
@@ -1145,6 +1186,7 @@ function renderAoiSummary() {
   $("aoiSummary").textContent = (n ? n + "-point zone" : "full frame") + " · " + e + " exclusion" + (e === 1 ? "" : "s");
 }
 function aoiEnter() {
+  if (!S.modelCfg) { notice("The model has not loaded yet, so the zone cannot be placed."); return; }
   S.aoiEdit = true;
   S.aoiBackup = JSON.parse(JSON.stringify(S.aoiPoints));
   if (S.aoiPoints.length < 3)
@@ -1163,10 +1205,18 @@ function aoiDone() {
   $("aoibar").style.display = "none";
   var modelPts = S.aoiPoints.map(function (p) {
     var q = pctToModel(p.x, p.y);
-    return { x: Math.round(q.x), y: Math.round(q.y) };
+    /* A point on the top or bottom edge means "all the way", padding included:
+       otherwise saving an untouched zone cut a strip off in other scale modes. */
+    var mh = S.modelCfg.modelHeight;
+    return { x: Math.round(q.x), y: p.y <= 0 ? 0 : p.y >= 100 ? mh : Math.round(q.y) };
   });
+  var before = S.settings.aoi_polygon;
   S.settings.aoi_polygon = modelPts;
-  saveSettings({ aoi_polygon: modelPts });
+  S.saving++;
+  saveSettings({ aoi_polygon: modelPts }).then(function (ok) {
+    S.saving--;
+    if (!ok) { S.settings.aoi_polygon = before; loadAoiFromSettings(); renderAoiSummary(); }
+  });
   drawAoi(); drawAoiHandles(); renderAoiSummary(); setDrawer(window.innerWidth >= 760);
 }
 function aoiCancel() {

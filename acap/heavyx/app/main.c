@@ -254,6 +254,14 @@ static void HTTP_ENDPOINT_model(const ACAP_HTTP_Response response, const ACAP_HT
 			payload = cJSON_CreateObject();
 
 		cJSON* description = settings ? cJSON_GetObjectItem(settings, "modelDescription") : NULL;
+		/* An upload that did not load is still there, and wins again at the
+		 * next start: the page has to offer to remove it. */
+		cJSON_AddBoolToObject(payload, "uploaded",
+			ACAP_FILE_Exists("localdata/model.tflite") || ACAP_FILE_Exists("localdata/labels.txt"));
+		cJSON_AddBoolToObject(payload, "rejected", ACAP_FILE_Exists(MODEL_REJECTED_PATH));
+		cJSON* status = ACAP_STATUS_Copy("model", "error");
+		if (status)
+			cJSON_AddItemToObject(payload, "error", status);
 		cJSON_AddStringToObject(payload, "description", (description && cJSON_IsString(description) && description->valuestring) ? description->valuestring : "");
 		ACAP_HTTP_Respond_JSON(response, payload);
 		cJSON_Delete(payload);
@@ -288,6 +296,10 @@ static void HTTP_ENDPOINT_model(const ACAP_HTTP_Response response, const ACAP_HT
 			if (ACAP_FILE_Exists("localdata/labels.txt"))
 				restartNeeded |= ACAP_FILE_Delete("localdata/labels.txt");
 		}
+
+		if (restartNeeded || cJSON_GetObjectItem(payload, "tflite_b64"))
+			if (ACAP_FILE_Exists(MODEL_REJECTED_PATH))
+				ACAP_FILE_Delete(MODEL_REJECTED_PATH);
 
 		cJSON* tfliteB64 = cJSON_GetObjectItem(payload, "tflite_b64");
 		cJSON* labelsContent = cJSON_GetObjectItem(payload, "labels_content");
@@ -779,6 +791,9 @@ int main(void) {
 	ACAP( APP_PACKAGE, ConfigUpdate );
 	LOG("------------ %s ----------\n",APP_PACKAGE);
 
+	/* Lets the web pages tell a restarted app from one still shutting down */
+	ACAP_STATUS_SetNumber("device", "started", ACAP_DEVICE_Timestamp());
+
 	settings = ACAP_Get_Config("settings");
 	if(!settings) {
 		ACAP_STATUS_SetString("model","status","Configuration error");
@@ -817,8 +832,12 @@ int main(void) {
 	} else {
 		/* Usually the camera is still booting and larod or the web server is
 		 * not ready yet. Stay up long enough for the web UI to show why. */
-		LOG_WARN("Model setup failed - trying again in 60 s\n");
-		g_timeout_add_seconds(60, restart_acap_cb, "model setup failed");
+		/* Later on it is probably something that will not pass by itself, such
+		 * as too little memory: do not keep loading the model over and over. */
+		int wait = ACAP_DEVICE_Uptime() < 900 ? 60 : 600;
+		LOG_WARN("Model setup failed - trying again in %d s\n", wait);
+		ACAP_STATUS_SetString("model", "status", "The model could not be started");
+		g_timeout_add_seconds(wait, restart_acap_cb, "model setup failed");
 	}
 	ACAP_HTTP_Node("model", HTTP_ENDPOINT_model);
 	ACAP_HTTP_Node("sd_download", HTTP_ENDPOINT_sd_download);
@@ -850,13 +869,20 @@ int main(void) {
     g_main_loop_run(main_loop);
 	LOG("Terminating and cleaning up %s\n",APP_PACKAGE);
 
-	Main_MQTT_Status(MQTT_DISCONNECTING); //Send graceful disconnect message
-	sd_writer_stop();   /* flush any capture still queued before teardown */
-	PTZ_Cleanup();
+	/* Restarting is how the app recovers from a broken video stream or AI
+	 * chip session, and the calls below talk to exactly those services. If one
+	 * never returns, end anyway: SIGALRM kills the process and it is respawned. */
+	alarm(60);
+
+	/* First what the camera would otherwise be left holding, then whatever
+	 * may have to wait for the network. */
 	OVERLAY_Cleanup();
-	output_http_stop();
+	sd_writer_stop();   /* flush any capture still queued before teardown */
+	Model_Cleanup();
+	PTZ_Cleanup();
+	Main_MQTT_Status(MQTT_DISCONNECTING); //Send graceful disconnect message
 	MQTT_Cleanup();
-	Model_Cleanup();   /* reports to the status tree, so before ACAP_Cleanup */
+	output_http_stop();
     ACAP_Cleanup();
     closelog();
 

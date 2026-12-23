@@ -14,7 +14,7 @@ in the archive is ignored.
   HEAVYX_PASS=... python -I scripts/fetch_captures.py --camera <camera-ip> \\
       --out captures/2026-10-21_site [--after 1792506330419] [--batch 300]
 """
-import argparse, getpass, os, re, sys, tarfile, time, urllib.request
+import argparse, getpass, http.client, os, re, sys, tarfile, time, urllib.request
 
 MEMBER = re.compile(r"^(images/[0-9]+\.jpg|labels/[0-9]+\.txt)$")
 
@@ -38,7 +38,9 @@ def newest_local(out):
     stems = sorted(f[:-4] for f in os.listdir(d) if f.endswith(".jpg")) if os.path.isdir(d) else []
     # One back from the newest: an interrupted run may have written that image
     # but not its label yet, and a frame without a label trains as "nothing here".
-    return stems[-2] if len(stems) > 1 else ""
+    if not stems:
+        return ""
+    return stems[-2] if len(stems) > 1 else str(int(stems[-1]) - 1)
 
 
 def fetch_batch(op, camera, after, count, out):
@@ -62,10 +64,13 @@ def fetch_batch(op, camera, after, count, out):
                 os.replace(dst + ".part", dst)
                 written += m.size
                 images += m.name.startswith("images/")
+        # tarfile stops at the end marker or, silently, at a cut between two
+        # files. Reading on raises IncompleteRead if bytes are missing.
+        while resp.read(1 << 16):
+            pass
     # A connection cut between two files looks like a normal end of archive
     if images != int(h["X-HeavyX-Images"]):
-        raise SystemExit(f"batch cut short: {images} of {h['X-HeavyX-Images']} images arrived. "
-                         "Run the same command again to resume.")
+        raise OSError(f"{images} of {h['X-HeavyX-Images']} images arrived")
     return (int(h["X-HeavyX-Images"]), int(h["X-HeavyX-Remaining"]),
             h["X-HeavyX-Last"], int(h["X-HeavyX-Total"]), written, time.time() - t0)
 
@@ -92,7 +97,17 @@ def main():
     after = args.after if args.after is not None else newest_local(args.out)
     got_imgs = got_bytes = batches = 0
     while True:
-        n, remaining, last, total, nbytes, dt = fetch_batch(op, args.camera, after, args.batch, args.out)
+        for attempt in range(1, 7):
+            try:
+                n, remaining, last, total, nbytes, dt = fetch_batch(op, args.camera, after, args.batch, args.out)
+                break
+            except (OSError, http.client.HTTPException, tarfile.TarError) as e:
+                # Also how the camera reports a file its card can no longer
+                # read; it leaves that one out of the next answer.
+                if attempt == 6:
+                    raise SystemExit(f"giving up: {e!r}. Run the same command again to resume.")
+                print(f"  batch cut short ({e!r}), trying again", file=sys.stderr)
+                time.sleep(2 * attempt)
         batches += 1
         got_imgs += n
         got_bytes += nbytes

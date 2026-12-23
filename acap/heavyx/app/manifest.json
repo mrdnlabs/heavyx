@@ -1,14 +1,21 @@
 {
-    "schemaVersion": "1.7.3",
+    "schemaVersion": "2.0.0",
     "acapPackageConf": {
         "setup": {
             "friendlyName": "HeavyX",
             "appName": "heavyx",
-            "vendor": "Machinery Tracking PoC (based on DetectX by Fred Juhlin)",
-            "embeddedSdkVersion": "3.0",
+            "vendor": "mrdnlabs",
+            "vendorId": "0000000000",
             "vendorUrl": "https://github.com/mrdnlabs/heavyx",
             "runMode": "respawn",
-            "version": "1.7.0"
+            "version": "1.7.0",
+            "architecture": "aarch64",
+            "compatibleOsVersions": [
+                {
+                    "min": "12.10.68",
+                    "max": "12"
+                }
+            ]
         },
         "configuration": {
             "settingPage": "index.html",
@@ -72,6 +79,10 @@
         }
     },
     "resources": {
+        "deepLearningProcessor": {
+            "enabled": true,
+            "required": false
+        },
         "linux": {
             "user": {
                 "groups": [

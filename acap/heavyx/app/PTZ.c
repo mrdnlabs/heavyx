@@ -215,9 +215,12 @@ static int position(double *pan, double *tilt, double *zoom) {
 static int ptz_probe(void) {
     char *r = ACAP_VAPIX_Get("param.cgi?action=list&group=Properties.PTZ");
     if (!r) return 0;
+    static int tries = 0;
+    int answered = strstr(r, ".PTZ.PTZ=") != NULL || ++tries > 20;
     ptz_supported = strstr(r, ".PTZ.PTZ=yes") != NULL &&
                     strstr(r, ".DigitalPTZ=yes") == NULL;
     free(r);
+    if (!answered) return 0;         /* parameters not loaded yet */
     ACAP_STATUS_SetBool("ptz", "supported", ptz_supported);
     return 1;
 }
@@ -513,11 +516,16 @@ static void set_tracking(int on, const char *label) {
 }
 
 static int    det_seq = -1, det_hits = 0;
-/* Parking is one command for a move that takes much longer than the usual
- * "this was us" window; without this it tripped our own manual detection. */
+static double det_pan = 0, det_tilt = 0, det_zoom = 0;
+static gint64 det_ts = 0;
+static int    coasting = 0;          /* the head is still finishing our last move */
+static int    last_pan_up = -1;      /* which way that was; -1 = no pan asked for */
+static double began_pan = 0, began_tilt = 0;   /* first unexplained step, see below */
+/* Parking is one command for a long way home. Until the head has stopped (or
+ * had ample time) movement is ours as long as it gets nearer. */
 static gint64 parking_until_us = 0;
 static int    parking_still = 0;
-static double det_pan = 0, det_tilt = 0, det_zoom = 0;
+static double parking_left = 0, parking_zoom_left = 0;
 
 static void enter_manual(gint64 now_us, const char *why, double hold_s) {
     if (hold_s <= 0) return;
@@ -541,92 +549,151 @@ static void enter_manual(gint64 now_us, const char *why, double hold_s) {
 static gint64 aimed_us[2][2];
 /* Whether the head really turns the way we expect a correction to turn it:
  * goes up each time it does and down when it does not. A camera mounted upside
- * down turns the other way, and there the rule below must never apply. */
+ * down turns the other way, and there the direction rules must not apply. */
 static int aim_trust[2];
 #define AIM_TRUST_MAX 10
-#define AIM_TRUST_MIN 5
+#define AIM_TRUST_MIN 3
+#define AIM_WINDOW_US ((gint64)(1.5 * G_USEC_PER_SEC))
 
+/* Correcting towards the target ends any parking move. */
 static void note_aim(double ex, double ey) {
     gint64 now = g_get_monotonic_time();
+    parking_until_us = 0;
+    last_pan_up = ex == 0 ? -1 : ex > 0;
     if (ex != 0) aimed_us[0][ex > 0] = now;
     if (ey != 0) aimed_us[1][ey < 0] = now;      /* target low -> tilt decreases */
+    /* Looking steeply down, a correction along one axis moves the other one a
+     * little as well, in either direction: say nothing about the smaller. */
+    if (fabs(ex) < fabs(ey)) aimed_us[0][0] = aimed_us[0][1] = now;
+    if (fabs(ey) < fabs(ex)) aimed_us[1][0] = aimed_us[1][1] = now;
+}
+
+static int aimed(int axis, int up, gint64 now_us) {
+    return now_us - aimed_us[axis][up] <= AIM_WINDOW_US;
 }
 
 /* Did the head move against everything we asked of this axis recently? That is
  * what a person panning away from the target looks like: we keep correcting
  * towards it, so "did we command anything lately" always said the movement was
  * ours, and we pulled against the joystick for as long as the target was in
- * view. */
-static int against_us(int axis, double moved, gint64 now_us, gint64 window_us) {
-    if (fabs(moved) <= 0.3) return 0;
+ * view. Also learns, from our own moves, which way this camera turns. */
+static int against_us(int axis, double moved, gint64 now_us) {
+    if (fabs(moved) <= 0.15) return 0;
     int up = moved > 0;
-    int same = now_us - aimed_us[axis][up]  <= window_us;
-    int opposite = now_us - aimed_us[axis][!up] <= window_us;
+    int same = aimed(axis, up, now_us), opposite = aimed(axis, !up, now_us);
     if (same == opposite) return 0;              /* both ways, or neither: no telling */
     if (same) {
         if (aim_trust[axis] < AIM_TRUST_MAX) aim_trust[axis]++;
         return 0;
     }
-    int trusted = aim_trust[axis] >= AIM_TRUST_MIN;
+    int trusted = aim_trust[axis] >= AIM_TRUST_MIN && fabs(moved) > 0.3;
     if (aim_trust[axis] > -AIM_TRUST_MAX) aim_trust[axis]--;
     return trusted;
 }
 
-/* Compare the newest position sample with the previous one. Three tests:
+/* A preset recall or a fast joystick covers more between two samples than any
+ * correction of ours: 100 is about 7 deg/s. One sample is then enough, and has
+ * to be, because the head may already have stopped by the next. */
+static int jumped(int axis, double moved, double dt, gint64 now_us) {
+    return fabs(moved) > fmax(4, 9 * dt) && aim_trust[axis] > -AIM_TRUST_MIN &&
+           !(aimed(axis, moved > 0, now_us) && !aimed(axis, moved < 0, now_us));
+}
+
+static double home_distance(double pan, double tilt) {
+    double d = ang_cw(pan, zcfg_num("homePan", 0));
+    if (d > 180) d = 360 - d;
+    return hypot(d, tilt - zcfg_num("homeTilt", -10));
+}
+
+/* Compare the newest position sample with the previous one:
  *   zoom changed, and we have not zoomed recently       -> a person (we zoom
  *                                                          rarely and rate-limited)
- *   pan/tilt moved, and we have not commanded recently  -> a person, but only
- *                                                          on two samples running,
- *                                                          so the tail of our own
- *                                                          slow move cannot trip it
- * "Recently" stretches at low speeds because our own moves take longer to
- * finish there. While we are actively correcting, movement in the direction we
- * are correcting in still passes for ours; against it, see against_us. */
+ *   pan/tilt moved, and we have not commanded recently  -> a person, unless the
+ *                                                          head is still finishing
+ *                                                          our last move
+ *   pan/tilt moved against what we asked for            -> a person
+ *   pan/tilt jumped                                     -> a person
+ * All but the first and last need two samples running. "Recently" stretches
+ * at low speeds, where our own moves take longer. */
 static void detect_manual(gint64 now_us) {
     pthread_mutex_lock(&pos_lock);
     int pv = pos_valid;
     int seq = (int)pos_seq;
     double cp = pos_pan, ct = pos_tilt, cz = pos_zoom;
+    gint64 ts = pos_ts;
     pthread_mutex_unlock(&pos_lock);
     if (!pv || seq == det_seq) return;
 
     if (det_seq >= 0 && cfg_bool("manualDetect", 1)) {
+        double dt = fmax(0.02, (ts - det_ts) / 1e6);
         double dpan = ang_cw(det_pan, cp);           /* wrap-safe, this site is at +/-180 */
         if (dpan > 180.0) dpan -= 360.0;
         double dtilt = ct - det_tilt, dzoom = cz - det_zoom;
         int moved_pt = fabs(dpan) > 0.2 || fabs(dtilt) > 0.2;
         int moved_z  = fabs(dzoom) > 20.0;
+        double hold_s = cfg_num("manualHoldSeconds", 60);
 
         double base  = cfg_num("manualQuietSeconds", 2.5);
         double scale = (last_cmd_spd > 0 && last_cmd_spd < 20) ? 20.0 / last_cmd_spd : 1.0;
-        gint64 pt_quiet_us = (gint64)(base * scale * G_USEC_PER_SEC);
-        gint64 z_quiet_us  = (gint64)((base * scale + 2.0) * G_USEC_PER_SEC);
+        gint64 quiet_us   = (gint64)(base * scale * G_USEC_PER_SEC);
+        gint64 z_quiet_us = quiet_us + 2 * G_USEC_PER_SEC;
+        gint64 since = now_us - last_cmd_us;
+
         if (parking_until_us) {
-            /* over when the head has stopped, or has had ample time */
+            double left = home_distance(cp, ct);
+            double zoom_left = fabs(cz - fmax(1, zcfg_num("homeZoom", 1)));
+            int away = left > parking_left + 0.3 || zoom_left > parking_zoom_left + 20;
+            parking_left = left;
+            parking_zoom_left = zoom_left;
+            det_hits = away ? det_hits + 1 : 0;
             parking_still = (moved_pt || moved_z) ? 0 : parking_still + 1;
-            if (now_us > parking_until_us ||
-                (parking_still >= 4 && now_us - last_cmd_us > pt_quiet_us))
+            if (det_hits >= 2) {
                 parking_until_us = 0;
-        }
-        int pt_ours = parking_until_us || now_us - last_cmd_us      <= pt_quiet_us;
-        int z_ours  = parking_until_us || now_us - last_zoom_cmd_us <= z_quiet_us;
-
-        int against = 0;
-        if (!parking_until_us)
-            against = against_us(0, dpan, now_us, pt_quiet_us) |
-                      against_us(1, dtilt, now_us, pt_quiet_us);
-
-        double hold_s = cfg_num("manualHoldSeconds", 60);
-        if (moved_z && !z_ours) {
-            enter_manual(now_us, "zoom changed", hold_s);
-            det_hits = 0;
-        } else if (moved_pt && (!pt_ours || against)) {
-            if (++det_hits >= 2) enter_manual(now_us, "pan/tilt moved", hold_s);
+                enter_manual(now_us, "moved while parking", hold_s);
+            } else if ((now_us > parking_until_us && parking_still) ||
+                       now_us > parking_until_us + 60 * G_USEC_PER_SEC ||
+                       (parking_still >= 4 && since > quiet_us)) {
+                parking_until_us = 0;
+                coasting = 0;
+                if (left > 2) {                      /* did not get there: try again later */
+                    park_done = 0;
+                    last_seen = now_us / 1e6;
+                }
+            }
         } else {
-            det_hits = 0;
+            /* Our own move can outlast the window: steeply down, a small
+             * correction is a long way round. It is still ours while it goes
+             * on without a pause, the way we asked, no faster than we asked. */
+            int like_ours = hypot(dpan, dtilt) <= 0.1 * last_cmd_spd * dt + 0.3 &&
+                            (fabs(dpan) <= 0.2 || last_pan_up < 0 || (dpan > 0) == last_pan_up ||
+                             aim_trust[0] < AIM_TRUST_MIN);
+            if (since <= quiet_us) coasting = 1;
+            else if (!moved_pt || !like_ours || since > 45 * G_USEC_PER_SEC) coasting = 0;
+
+            int against = against_us(0, dpan, now_us) | against_us(1, dtilt, now_us);
+            if (moved_z && now_us - last_zoom_cmd_us > z_quiet_us) {
+                enter_manual(now_us, "zoom changed", hold_s);
+                det_hits = 0;
+            } else if (jumped(0, dpan, dt, now_us) || jumped(1, dtilt, dt, now_us)) {
+                enter_manual(now_us, "pan/tilt moved", hold_s);
+                det_hits = 0;
+            } else if (moved_pt && (!coasting || against ||
+                                    /* It began while we were idle and goes on the same
+                                     * way. That we have started to correct since does
+                                     * not make it ours. */
+                                    (dpan * began_pan > 0.04 && !aimed(0, dpan > 0, now_us)) ||
+                                    (dtilt * began_tilt > 0.04 && !aimed(1, dtilt > 0, now_us)))) {
+                began_pan = began_tilt = 0;
+                if (++det_hits >= 2) enter_manual(now_us, "pan/tilt moved", hold_s);
+                else if (!coasting) { began_pan = dpan; began_tilt = dtilt; }
+            } else {
+                det_hits = 0;
+                began_pan = began_tilt = 0;
+            }
         }
     }
     det_seq = seq;
+    det_ts = ts;
     det_pan = cp; det_tilt = ct; det_zoom = cz;
 }
 
@@ -746,8 +813,15 @@ static gboolean ptz_tick(gpointer data) {
         set_tracking(0, NULL);
         det_seq = -1;   /* re-baseline: the head may be moved while we are off */
         parking_until_us = 0;
+        last_seen = 0;
+        double left = manual_until_us > now_us ? (manual_until_us - now_us) / 1e6 : 0;
+        publish_hold(left, left > 0 ? manual_reason : "");
         return G_SOURCE_CONTINUE;
     }
+    /* The clock for "lost" starts when steering does. It used to start with
+     * the first target, so after a restart on an empty scene the camera stayed
+     * zoomed in on nothing for good. */
+    if (!last_seen) last_seen = now_us / 1e6;
     detect_manual(now_us);
     if (manual_until_us && now_us < manual_until_us) {
         double rem = (manual_until_us - now_us) / 1e6;
@@ -838,7 +912,7 @@ static gboolean ptz_tick(gpointer data) {
         double loss_s  = cfg_num("lossZoomoutSeconds", 25);
         int    step    = (int)cfg_num("lossZoomoutStep", -700);
         int    max_st  = (int)cfg_num("lossZoomoutMaxSteps", 4);
-        if (last_seen && now - last_seen > loss_s &&
+        if (!park_done && now - last_seen > loss_s &&
             now - last_zoomout_at >= loss_s && zoomout_steps < max_st) {
             char p[64];
             snprintf(p, sizeof(p), "rzoom=%d", step);
@@ -861,7 +935,7 @@ static gboolean ptz_tick(gpointer data) {
          * park_done keeps it to a single move per loss, not one per tick. */
         if (zone_enabled() && cJSON_IsTrue(cJSON_GetObjectItem(zone_cfg(), "parkEnabled"))) {
             double park_after = zcfg_num("returnSeconds", 120);
-            if (!park_done && last_seen && now - last_seen > park_after) {
+            if (!park_done && now - last_seen > park_after) {
                 char p[160];
                 snprintf(p, sizeof(p), "pan=%.2f&tilt=%.2f&zoom=%d",
                          zcfg_num("homePan", 0), zcfg_num("homeTilt", -10),
@@ -877,6 +951,8 @@ static gboolean ptz_tick(gpointer data) {
                 /* ~0.06 deg/s per unit of speed, measured; 0.05 to be generous */
                 parking_until_us = now_us + (gint64)((dist / (0.05 * spd) + 5) * G_USEC_PER_SEC);
                 parking_still = 0;
+                parking_left = parking_zoom_left = 1e9;
+                det_hits = 0;
                 park_done = 1;
                 syslog(LOG_INFO, "ptz: no target for %lds — parking at home",
                        (long)(now - last_seen));
@@ -984,9 +1060,13 @@ static gboolean ptz_tick(gpointer data) {
         if (pv) {
             double pmin = zcfg_num("panMin", -180), pmax = zcfg_num("panMax", 180);
             double tmin = zcfg_num("tiltMin", -90), tmax = zcfg_num("tiltMax", 20);
+            if (tmin > tmax) { double t = tmin; tmin = tmax; tmax = t; }
+            /* In a zone narrower than two margins both walls would hold */
             double marg = zcfg_num("edgeMargin", 2);
+            double marg_t = fmin(marg, (tmax - tmin) / 4);
+            if (pmax - pmin < 359.9) marg = fmin(marg, ang_cw(pmin, pmax) / 4);
             wall_x = pan_blocked(ex, cp, pmin, pmax, marg);
-            wall_y = (ey > 0 && ct - tmin <= marg) || (ey < 0 && tmax - ct <= marg);
+            wall_y = (ey > 0 && ct - tmin <= marg_t) || (ey < 0 && tmax - ct <= marg_t);
         } else {
             /* Cannot tell where the zone is relative to us: stay put. */
             wall_x = wall_y = 1;
@@ -996,6 +1076,13 @@ static gboolean ptz_tick(gpointer data) {
     }
     int walled = wall_x || wall_y;
 
+    /* Some lenses report more than 1 at their widest: if the last zoom-out
+     * changed nothing, this is it. */
+    static double zoom_before_edge = -1;
+    if (!edge) zoom_before_edge = -1;
+    else if (pv && zoom_before_edge >= 0 && now - last_edge_zoom_at >= 1.5 &&
+             cz > zoom_before_edge - 5)
+        at_wide = 1;
     if (edge && !at_wide) {
         /* At full wide there is nothing left to zoom out, and what helps is
          * turning towards the target: this branch used to repeat a zoom-out
@@ -1011,6 +1098,7 @@ static gboolean ptz_tick(gpointer data) {
             snprintf(p, sizeof(p), "rzoom=%d", estep);
             vapix_ptz(p);
             last_edge_zoom_at = now;
+            zoom_before_edge = pv ? cz : -1;
             snprintf(cmd, sizeof(cmd), "rzoom %d (edge)", estep);
         } else {
             snprintf(cmd, sizeof(cmd), "edge (waiting)");
@@ -1154,6 +1242,8 @@ int PTZ_Init(cJSON *settings) {
      * is a smaller fraction of a smaller error. Safe to do only because the
      * VAPIX call no longer blocks this thread; zoom stays rate-limited above,
      * since it is panning that benefits from the higher rate. */
+    last_cmd_us = g_get_monotonic_time();   /* the head may still be finishing a move
+                                             * from before a restart */
     double hz = cfg_num("tickHz", 5);
     if (hz < 1)  hz = 1;
     if (hz > 10) hz = 10;      /* beyond this we outrun the lens, not the math */

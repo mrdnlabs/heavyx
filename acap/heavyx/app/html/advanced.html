@@ -348,6 +348,7 @@ $(document).ready(function() {
             $(".acapName").html(App.manifest.acapPackageConf.setup.friendlyName);
             $("#model_status").text("Status: " + App.status.model.status);
             createLabelCheckboxes(App.model ? App.model.labels : [], App.settings.ignore || []);
+            if (!App.model) setTimeout(function() { location.reload(); }, 10000);   // still loading
             $("#prioritize").val(App.settings.prioritize || "accuracy");
             $("#minEventDuration").val(App.settings.minEventDuration);
 
@@ -399,16 +400,21 @@ $(document).ready(function() {
     // call, waiting until it was done.
     $('#sd_download_btn').click(async function() {
         var btn = $(this).prop('disabled', true), msg = $('#sd_status_msg');
-        var after = '', part = 1, saved = 0;
+        var after = '', part = 1, saved = 0, retries = 0;
         try {
             for (;;) {
                 btn.text('Downloading part ' + part + '…');
                 var r = await fetch('sd_download?count=500&after=' + encodeURIComponent(after), { credentials: 'same-origin' });
                 if (!r.ok) throw new Error('the app answered ' + r.status);
+                var body;
+                // A file the card can no longer read ends the part early, and
+                // the app leaves it out the next time: just ask again.
+                try { body = await r.blob(); } catch (e) { if (++retries > 5) throw e; continue; }
+                retries = 0;
                 var images = +r.headers.get('X-HeavyX-Images'), left = +r.headers.get('X-HeavyX-Remaining');
                 if (!images) break;
                 after = r.headers.get('X-HeavyX-Last');
-                var url = URL.createObjectURL(await r.blob());
+                var url = URL.createObjectURL(body);
                 var a = document.createElement('a');
                 a.href = url;
                 a.download = 'heavyx_export_' + String(part).padStart(3, '0') + '.tar';
@@ -419,7 +425,7 @@ $(document).ready(function() {
                 if (!left) break;
                 part++;
             }
-            msg.text(saved ? saved + ' images downloaded in ' + part + (part > 1 ? ' parts. Unpack them all into the same folder.' : ' part.') : 'No captures on the SD card.');
+            msg.text(saved ? saved + ' images downloaded in ' + part + (part > 1 ? ' parts. Check that your browser saved every one, then unpack them all into the same folder.' : ' part.') : 'No captures on the SD card.');
         } catch (e) {
             msg.text('Download stopped after ' + saved + ' images: ' + e.message + '. For large sets use scripts/fetch_captures.py, which can resume.');
         }
@@ -457,6 +463,7 @@ function updateSdCount(count) {
     $('#sd_image_max').toggle(count >= max);
 }
 
+let labelSaves = Promise.resolve();
 function createLabelCheckboxes(labels, ignoreList) {
     const grid = $('#labelsGrid');
     grid.empty();
@@ -479,16 +486,15 @@ function createLabelCheckboxes(labels, ignoreList) {
     }
     $('.label-checkbox').change(function() {
         const label = $(this).data('label'), show = this.checked;
-        // Start from the current list, which another page may have changed
-        $.ajax({ type: "GET", url: "settings", dataType: 'json', cache: false,
-            success: function(current) {
-                const list = (current.ignore || []).filter(item => item !== label);
-                if (!show) list.push(label);
-                App.settings.ignore = list;
-                postSettings({ ignore: list });
-            },
-            error: function() { alert('Not saved: the app did not answer'); }
-        });
+        // One at a time: each starts from the app's current list and replaces
+        // it, so two running side by side would lose the first change.
+        labelSaves = labelSaves.then(async function() {
+            const current = await $.ajax({ type: "GET", url: "settings", dataType: 'json', cache: false });
+            const list = (current.ignore || []).filter(item => item !== label);
+            if (!show) list.push(label);
+            App.settings.ignore = list;
+            await $.ajax({ type: "POST", url: "settings", contentType: 'application/json', data: JSON.stringify({ ignore: list }) });
+        }).catch(function() { alert('Not saved: the app did not answer'); });
     });
 }
 $('#minEventDuration').change(function() {
