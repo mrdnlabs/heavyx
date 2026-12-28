@@ -25,7 +25,8 @@ Grab `HeavyX_<ver>_aarch64.eap` from
 [Releases](https://github.com/mrdnlabs/heavyx/releases) →
 camera Apps page → install → start → **Open**. Releases from 1.7.0 on are
 signed by Axis, so "Allow unsigned apps" can stay off. When upgrading, stop the
-app first; settings are kept. Or:
+app first. Going from an unsigned version to a signed one, the camera may ask
+you to remove the old one, which deletes its settings. Or:
 
 ```bash
 cd acap/heavyx && AXIS_USER=root AXIS_PASS=... ./install.sh <camera-ip>
