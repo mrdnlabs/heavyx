@@ -34,8 +34,12 @@ overlays always cover all classes.
 - Camera events: "HeavyX: <label>" per class + "HeavyX: Tracking" state
 
 ## Build
-`./build.sh`. For a package Axis will sign, see the comment at the top of it. Model swap = replace `app/model/model.tflite` + `labels.txt`,
-rebuild (quantization constants are extracted at build time).
+`./build.sh`. For a package Axis will sign, see the comment at the top of it, then
+run `python sign.py <package>.eap`: you sign in to My Axis in the Chrome window it
+opens, and it uploads the package and checks what comes back.
+
+Model swap = replace `app/model/model.tflite` + `labels.txt`, rebuild
+(quantization constants are extracted at build time).
 
 ## Lineage & licenses
 - Fork of [DetectX](https://github.com/pandosme/DetectX) by Fred Juhlin (MIT

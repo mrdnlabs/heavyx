@@ -20,8 +20,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Create a virtual environment for installations using pip
 RUN python3 -m venv /opt/venv
 
-# Install TensorFlow for model parameter extraction (CACHED)
-RUN . /opt/venv/bin/activate && pip install --no-cache-dir tensorflow
+# Install TensorFlow for model parameter extraction (CACHED). Pinned: numpy 2.6.0
+# breaks "import tensorflow" in 2.22.1.
+RUN . /opt/venv/bin/activate && pip install --no-cache-dir tensorflow==2.22.1 numpy==2.5.5
 
 #-------------------------------------------------------------------------------
 # Stage 2: Build ACAP application
